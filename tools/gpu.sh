@@ -996,6 +996,10 @@ tool_job() {
 # 2026-11-13 (heavy-realtime-mem-floor-1): the list lives in tools/realtime_suites.conf (GPU_REALTIME_CONF), which heavy
 # reads too; a box also runs at most RT_MAX of them at once and only while it has fewer than RT_BUSY jobs (set_box).
 REALTIME_SUITES=${GPU_REALTIME_SUITES:-$(sed 's/#.*//' "${GPU_REALTIME_CONF:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/realtime_suites.conf}" 2>/dev/null | tr '\n' ' ')}; [[ -n ${REALTIME_SUITES// /} ]] || REALTIME_SUITES="headless_lossy headless_lossy_* headless_latency headless_feel"
+# A suite's import on the box (REMOTE_SUITE): seconds per try (0 = no limit) and tries before the job is given back (0 = until
+# complete). Digits only: they go into the box's script text. A non-number fails loudly here rather than on the box.
+GPU_IMPORT_TIMEOUT=${GPU_IMPORT_TIMEOUT:-1800} GPU_IMPORT_TRIES=${GPU_IMPORT_TRIES:-3}
+[[ $GPU_IMPORT_TIMEOUT =~ ^[0-9]+$ && $GPU_IMPORT_TRIES =~ ^[0-9]+$ ]] || { echo "gpu.sh: GPU_IMPORT_TIMEOUT/GPU_IMPORT_TRIES must be whole numbers (0 = unlimited)" >&2; exit 2; }
 # After offer_eligible (UW_KIND, UW_REST): exit 0 when the job runs a real-time suite.
 realtime_job() {
 	local names=() a s p seen=0
@@ -1242,6 +1246,41 @@ fi
 systemctl --user set-property --runtime gpu-suites.slice MemoryMax="${cap}M" 2>/dev/null
 # in_slice <command...>: runs it in its own scope in that slice, capped at max_gb, without swap.
 in_slice() { systemd-run --user --scope --quiet --collect --slice=gpu-suites.slice -p MemoryMax="${max_gb}G" -p MemorySwapMax=0 -- "$@"; }
+# import_missing <project dir>: how many outputs the tree's *.import files name (dest_files) do not exist, for sources
+# that exist and imported valid; dirs with a .gdignore and .godot are skipped. Lists the first few on stderr.
+import_missing() {
+	command -v python3 >/dev/null || { echo 0; return 0; }
+	python3 -I - "$1" <<'PY'
+import os, re, sys
+root = os.path.abspath(sys.argv[1])
+dest = re.compile(r'^dest_files=\[(.*)\]\s*$', re.M)
+miss = []
+for d, dirs, files in os.walk(root, followlinks=True):
+	if ".gdignore" in files:
+		dirs[:] = []
+		continue
+	dirs[:] = [x for x in dirs if x not in (".godot", ".git")]
+	for f in files:
+		if not f.endswith(".import") or not os.path.exists(os.path.join(d, f[:-7])):
+			continue
+		try:
+			t = open(os.path.join(d, f), encoding="utf-8", errors="replace").read()
+		except OSError:
+			continue
+		if re.search(r'^valid=false', t, re.M):
+			continue
+		m = dest.search(t)
+		if not m:
+			continue
+		for p in re.findall(r'"res://([^"]+)"', m.group(1)):
+			if not os.path.exists(os.path.join(root, p)):
+				miss.append(os.path.relpath(os.path.join(d, f[:-7]), root))
+				break
+for p in miss[:5]:
+	print("gpu.sh: not imported: " + p, file=sys.stderr)
+print(len(miss))
+PY
+}
 # The class cache stays here between runs; a stale one reads as "Identifier not declared".
 if [ "$kind" != tool ]; then
 ilog=$HOME/gpu/suite/$wsid.import.log
@@ -1254,13 +1293,37 @@ if [ -f "$ccache" ] && { grep -q 'class": &"Dot' "$ccache" || [ -n "$(find -L ad
 fi
 # Outputs a full disk cut short (import_heal) would load as "Unrecognized binary resource file" forever; drop them so this import rebuilds them.
 n=$(import_heal .godot/imported); [ "${n:-0}" = 0 ] || echo "gpu.sh: $n cut-short import outputs in $wsid on $(hostname), re-importing them" >&2
-in_slice nice -n 5 timeout 1800 "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
-# A stale class cache (a script gained a class_name or a member since the last run here) reads as
-# "Could not resolve external class member"; one import over a cleared cache fixes it, so retry once.
-if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
-	rm -f .godot/global_script_class_cache.cfg .godot/uid_cache.bin
-	in_slice nice -n 5 timeout 1800 "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
-fi
+# 2026-11-28 (fc-headless-net-1): on a loaded PH (load ~105 on 40 vCPUs) a cold FC import ran past `timeout 1800`, was
+# killed at 27% of its reimport (textures first, the people_*.glb and rifle.glb scenes not yet written, uid_cache.bin not
+# rebuilt), and the suite ran on it anyway: "people_*.glb missing" and "invalid UID" in headless_net/presentation/viewarms
+# on PH only. Now the import's exit code is checked and every *.import's dest_files must exist afterwards; an import cut
+# short is run again (Godot resumes it: finished outputs are kept) up to GPU_IMPORT_TRIES times (default 3, 0 = until
+# complete), each bounded by GPU_IMPORT_TIMEOUT seconds (default 1800, 0 = no limit). Still incomplete: the workspace is
+# marked (.godot/.gpu-import-incomplete, so SEED_WS never copies it on) and the job is given back (75), never run broken.
+imark=.godot/.gpu-import-incomplete
+itimeout=${GPU_IMPORT_TIMEOUT:-1800} itries=${GPU_IMPORT_TRIES:-3} itry=0
+while :; do
+	itry=$((itry + 1))
+	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
+	irc=$?
+	# A stale class cache (a script gained a class_name or a member since the last run here) reads as
+	# "Could not resolve external class member"; one import over a cleared cache fixes it, so retry once.
+	if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
+		rm -f .godot/global_script_class_cache.cfg .godot/uid_cache.bin
+		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
+		irc=$?
+	fi
+	grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog" && break
+	n=$(import_heal .godot/imported)
+	miss=$(import_missing .)
+	if [ "$irc" = 0 ] && [ "${n:-0}" = 0 ] && [ "${miss:-0}" = 0 ]; then rm -f "$imark"; break; fi
+	: > "$imark"
+	echo "gpu.sh: import of $project on $(hostname) incomplete after try $itry (rc=$irc$([ "$irc" = 124 ] && echo ", timed out after ${itimeout}s"), $miss outputs missing, $n cut short, load $(cut -d' ' -f1 /proc/loadavg))" >&2
+	if [ "$itries" != 0 ] && [ "$itry" -ge "$itries" ]; then
+		echo "gpu.sh: BUSY the import of $project on $(hostname) is still incomplete after $itry tries; kept for the next job here to resume, job given back" >&2
+		exit 75
+	fi
+done
 # A parse error only shows as a suite hung until its timeout; stop here and say it.
 if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 	echo "gpu.sh: import of $project failed on the box:"
@@ -1371,6 +1434,8 @@ src=
 for p in $cands; do
 	[ "$p" != "$wsid" ] || continue
 	[ -f "ws/$p/${p%%~*}/.godot/global_script_class_cache.cfg" ] || continue
+	# A workspace whose import was cut short (REMOTE_SUITE's marker) would hand its gaps on to this one.
+	[ ! -e "ws/$p/${p%%~*}/.godot/.gpu-import-incomplete" ] || continue
 	exec 6>>"suite/$p.lock"
 	if flock -n 6; then src=$p; break; fi
 	exec 6>&-
@@ -1381,7 +1446,7 @@ rm -rf "$tmp"
 sg=ws/$src/${src%%~*}/.godot
 if mkdir -p "$tmp" && (cd "$sg" && find . -mindepth 1 -maxdepth 1 ! -name imported -exec cp -a --reflink=auto {} "$OLDPWD/$tmp/" \;) 2>/dev/null \
 	&& { [ ! -d "$sg/imported" ] || cp -al "$sg/imported" "$tmp/imported" 2>/dev/null || { rm -rf "$tmp/imported"; cp -a --reflink=auto "$sg/imported" "$tmp/imported"; }; }; then
-	rm -rf "$tmp/test-logs" "$tmp/global_script_class_cache.cfg" "$tmp/uid_cache.bin"
+	rm -rf "$tmp/test-logs" "$tmp/global_script_class_cache.cfg" "$tmp/uid_cache.bin" "$tmp/.gpu-import-incomplete"
 	# Never pass on an output a full disk cut short in the source (import_heal, from GUARD_FN).
 	n=$(import_heal "$tmp/imported"); [ "${n:-0}" = 0 ] || echo "gpu.sh: dropped $n cut-short import outputs from $src's .godot before seeding $wsid" >&2
 	mv -T "$tmp" "$dst/.godot" 2>/dev/null && echo "gpu.sh: seeded $wsid's .godot on this box from $src" >&2
@@ -1517,7 +1582,7 @@ offer_on() {
 	who="$(whoami)@$(hostname -s) since $(date +%H:%M:%S): $project: $*"
 	local need_gb; need_gb=$(learned_need_gb "$*")
 	trap '' PIPE  # a box that vanishes mid-handshake is a 75, not a SIGPIPE death
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
