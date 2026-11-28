@@ -1501,37 +1501,44 @@ hide_export_presets() {
     mkdir -p "$(dirname "$ex")" && echo 'export_presets.cfg' >> "$ex"
 }
 
-# An export_presets.cfg made earlier from the old preset text (exclude_filter without the
-# delivered map folders) packs every downloaded map: 30+ minutes and a 1.2 GB pck. An
-# exclude_filter that is exactly one of the old texts (so never hand-edited) is rewritten;
-# any other one gets a hint when the game links the map folders. Never touches other lines.
+# A game that links the delivered map folders (maps/imported, maps/imported_dm) must not
+# export them: 1.2 GB and a 30+ minute export, and maps are fetched when picked. In an
+# existing export_presets.cfg every preset's exclude_filter that lacks either pattern gets
+# the missing one appended; everything else the file holds (the user's own patterns, CRLF
+# line endings, the editor's spacing) is kept. A line it cannot parse only gets a hint.
 refresh_export_filters() {
-    local cfg="$1/export_presets.cfg" base new line cur changed=0 tmp
-    local maps="maps/imported/*, maps/imported_dm/*"
-    local pre='examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
-    [ -f "$cfg" ] || return 0
+    local cfg="$1/export_presets.cfg" line cr val miss p have item tmp changed=0 bad=0
+    local re='^([[:space:]]*exclude_filter[[:space:]]*=[[:space:]]*")(.*)("[[:space:]]*)$'
+    [ -f "$cfg" ] && [ -e "$1/maps/imported" ] || return 0
     tmp="$cfg.flt.$$"; : > "$tmp"
     while IFS= read -r line || [ -n "$line" ]; do
+        cr=""; case "$line" in *$'\r') cr=$'\r'; line="${line%$'\r'}" ;; esac
         case "$line" in
-            'exclude_filter="'*)
-                cur="${line#exclude_filter=\"}"; cur="${cur%\"}"
-                for base in "$pre, export_presets*.cfg" "$pre, web/build/*, export_presets*.cfg"; do
-                    if [ "$cur" = "$base" ]; then
-                        new="${base%, export_presets*.cfg}, $maps, export_presets*.cfg"
-                        line="exclude_filter=\"$new\""; changed=1; break
+            *exclude_filter*)
+                if [[ "$line" =~ $re ]]; then
+                    val="${BASH_REMATCH[2]}"; miss=""
+                    for p in 'maps/imported/*' 'maps/imported_dm/*'; do
+                        have=0
+                        while IFS= read -r item; do
+                            item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"
+                            [ "$item" = "$p" ] && have=1
+                        done <<< "${val//,/$'\n'}"
+                        [ "$have" = 1 ] || miss="${miss:+$miss, }$p"
+                    done
+                    if [ -n "$miss" ]; then
+                        val="${val%"${val##*[![:space:]]}"}"
+                        line="${BASH_REMATCH[1]}${val:+$val, }$miss${BASH_REMATCH[3]}"; changed=1
                     fi
-                done ;;
+                else bad=1; fi ;;
         esac
-        printf '%s\n' "$line" >> "$tmp"
+        printf '%s%s\n' "$line" "$cr" >> "$tmp"
     done < "$cfg"
     if [ "$changed" = 1 ]; then
         mv -f "$tmp" "$cfg"
-        echo "export_presets.cfg: exclude_filter now leaves out maps/imported and maps/imported_dm (maps are fetched when picked)" >&2
-    else
-        rm -f "$tmp"
-        if [ -e "$1/maps/imported" ] && ! grep -q '^exclude_filter=.*maps/imported/\*' "$cfg"; then
-            echo "${YLW}export_presets.cfg bundles the downloaded maps (slow, ~1 GB pck): add \"maps/imported/*, maps/imported_dm/*\" to each preset's exclude_filter${OFF}" >&2
-        fi
+        echo "export_presets.cfg: appended maps/imported/*, maps/imported_dm/* to exclude_filter (maps are fetched when picked, not bundled)" >&2
+    else rm -f "$tmp"; fi
+    if [ "$bad" = 1 ]; then
+        echo "${YLW}export_presets.cfg has an exclude_filter bootstrap cannot read: add \"maps/imported/*, maps/imported_dm/*\" to it (the downloaded maps make a ~1 GB pck)${OFF}" >&2
     fi
 }
 

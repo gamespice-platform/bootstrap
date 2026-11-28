@@ -1679,27 +1679,33 @@ function Hide-ExportPresets ($dir) {
 # template. The file is the game's export_presets.example.cfg when there is none yet
 # (the editor rewrites export_presets.cfg, so games track only the example); a game with
 # neither, or whose file has no such preset, gets the default one (Get-DefaultExportPreset).
-# An export_presets.cfg made from the old preset text packs every downloaded map (30+
-# minutes, a 1.2 GB pck). An exclude_filter that is exactly one of the old texts is
-# rewritten to leave out the delivered map folders; any other one gets a hint.
+# A game that links the delivered map folders (maps/imported, maps/imported_dm) must not
+# export them (1.2 GB, a 30+ minute export; maps are fetched when picked). Every preset's
+# exclude_filter in an existing export_presets.cfg that lacks either pattern gets the
+# missing one appended; the user's own patterns, line endings and spacing are kept. A line
+# it cannot parse only gets a hint.
 function Update-ExportFilters ($dir) {
     $cfg = Join-Path $dir 'export_presets.cfg'
-    if (-not (Test-Path $cfg)) { return }
-    $pre = 'examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
-    $olds = @("$pre, export_presets*.cfg", "$pre, web/build/*, export_presets*.cfg")
-    $changed = $false
-    $lines = @(Get-Content -LiteralPath $cfg | ForEach-Object {
-        if ($_ -match '^exclude_filter="(.*)"$' -and $olds -contains $Matches[1]) {
-            $changed = $true
-            'exclude_filter="' + ($Matches[1] -replace ', export_presets\*\.cfg$', ', maps/imported/*, maps/imported_dm/*, export_presets*.cfg') + '"'
-        } else { $_ }
+    if (-not ((Test-Path $cfg) -and (Test-Path (Join-Path $dir 'maps/imported')))) { return }
+    $raw = [IO.File]::ReadAllText($cfg)
+    $changed = $false; $bad = $false
+    $out = [regex]::Replace($raw, '(?m)^(?<pre>[ \t]*exclude_filter[ \t]*=[ \t]*")(?<val>[^\r\n]*?)(?<post>"[ \t]*)(?=\r?$)', {
+        param($m)
+        $val = $m.Groups['val'].Value
+        $have = @($val -split ',' | ForEach-Object { $_.Trim() })
+        $miss = @('maps/imported/*', 'maps/imported_dm/*' | Where-Object { $have -notcontains $_ })
+        if ($miss.Count -eq 0) { return $m.Value }
+        $script:changed = $true
+        $val = $val.TrimEnd()
+        $m.Groups['pre'].Value + $(if ($val) { "$val, " } else { '' }) + ($miss -join ', ') + $m.Groups['post'].Value
     })
+    if ([regex]::IsMatch($raw, '(?m)^[ \t]*exclude_filter') -and
+        ([regex]::Matches($raw, '(?m)^[ \t]*exclude_filter').Count -ne [regex]::Matches($raw, '(?m)^[ \t]*exclude_filter[ \t]*=[ \t]*"[^\r\n]*"[ \t]*\r?$').Count)) { $bad = $true }
     if ($changed) {
-        [IO.File]::WriteAllLines($cfg, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
-        Say 'export' 'export_presets.cfg: exclude_filter now leaves out maps/imported and maps/imported_dm (maps are fetched when picked)'
-    } elseif ((Test-Path (Join-Path $dir 'maps/imported')) -and -not (@($lines) -match '^exclude_filter=.*maps/imported/\*')) {
-        Say 'export' 'export_presets.cfg bundles the downloaded maps (slow, ~1 GB pck): add "maps/imported/*, maps/imported_dm/*" to each preset''s exclude_filter'
+        [IO.File]::WriteAllText($cfg, $out, (New-Object Text.UTF8Encoding $false))
+        Say 'export' 'export_presets.cfg: appended maps/imported/*, maps/imported_dm/* to exclude_filter (maps are fetched when picked, not bundled)'
     }
+    if ($bad) { Say 'export' 'export_presets.cfg has an exclude_filter bootstrap cannot read: add "maps/imported/*, maps/imported_dm/*" to it (the downloaded maps make a ~1 GB pck)' }
 }
 
 function Set-ExportPreset ($dir, $preset, $template) {

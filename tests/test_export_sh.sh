@@ -71,22 +71,31 @@ set_export_preset "$g" "Linux x86_64" "/t"
 check 'preset: a missing key is added' '[ "$(tail -n1 "$cfg")" = "custom_template/release=\"/t\"" ]'
 check 'preset: an unknown preset is refused' '! set_export_preset "$g" macOS /t 2>/dev/null'
 
-pre='examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
-mk() { printf '[preset.0]\nname="Linux x86_64"\nexclude_filter="%s"\n\n[preset.0.options]\ncustom_template/release=""\n' "$1" > "$cfg"; }
-mk "$pre, export_presets*.cfg"
+mk() { printf '[preset.0]\nname="Linux x86_64"\nexclude_filter="%s"\n\n[preset.0.options]\ncustom_template/release=""\n[preset.1]\nname="Windows x86_64"\nexclude_filter="%s"\n' "$1" "${2-$1}" > "$cfg"; }
+mkdir -p "$g/maps/imported"
+mk "docs/*, my/own/*" "tools/*"
 set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
-check 'filters: an old unmodified filter gains the map folders' 'grep -qxF "exclude_filter=\"$pre, maps/imported/*, maps/imported_dm/*, export_presets*.cfg\"" "$cfg" && grep -q "leaves out maps/imported" "$T/err"'
-mk "$pre, web/build/*, export_presets*.cfg"
+check 'filters: both missing patterns are appended, the user patterns kept' 'grep -qxF "exclude_filter=\"docs/*, my/own/*, maps/imported/*, maps/imported_dm/*\"" "$cfg"'
+check 'filters: every preset gets them' '[ "$(grep -c "maps/imported_dm/\*" "$cfg")" = 2 ] && grep -qxF "exclude_filter=\"tools/*, maps/imported/*, maps/imported_dm/*\"" "$cfg"'
+check 'filters: one line says so' '[ "$(grep -c "appended maps/imported" "$T/err")" = 1 ]'
+cp "$cfg" "$T/once.cfg"; set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
+check 'filters: a second run changes nothing and says nothing' 'cmp -s "$cfg" "$T/once.cfg" && ! grep -q "maps/imported" "$T/err"'
+mk "docs/*, maps/imported/*"
 set_export_preset "$g" "Linux x86_64" /t 2>/dev/null
-check 'filters: the old default (web/build) is refreshed too' 'grep -qxF "exclude_filter=\"$pre, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg\"" "$cfg"'
-mk "docs/*, my/own/*, export_presets*.cfg"; cp "$cfg" "$T/hand.cfg"; mkdir -p "$g/maps/imported"
+check 'filters: only the missing pattern is appended' 'grep -qxF "exclude_filter=\"docs/*, maps/imported/*, maps/imported_dm/*\"" "$cfg"'
+printf '[preset.0]\r\nname="Linux x86_64"\r\nexclude_filter = "docs/*,  export_presets*.cfg" \r\n\r\n[preset.0.options]\r\ncustom_template/release=""\r\n' > "$cfg"
+set_export_preset "$g" "Linux x86_64" /t 2>/dev/null
+cr="$(printf '\r')"
+check 'filters: CRLF and odd spacing are kept, the pattern appended' 'grep -qxF "exclude_filter = \"docs/*,  export_presets*.cfg, maps/imported/*, maps/imported_dm/*\" $cr" "$cfg" && grep -q "^name=.*$cr$" "$cfg"'
+printf '[preset.0]\nname="Linux x86_64"\nexclude_filter=""\n[preset.0.options]\ncustom_template/release=""\n' > "$cfg"
+set_export_preset "$g" "Linux x86_64" /t 2>/dev/null
+check 'filters: an empty filter gets just the patterns' 'grep -qxF "exclude_filter=\"maps/imported/*, maps/imported_dm/*\"" "$cfg"'
+printf '[preset.0]\nname="Linux x86_64"\nexclude_filter=PackedStringArray("a")\n[preset.0.options]\ncustom_template/release=""\n' > "$cfg"
 set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
-check 'filters: a hand-edited filter is never rewritten' 'grep -qxF "exclude_filter=\"docs/*, my/own/*, export_presets*.cfg\"" "$cfg"'
-check 'filters: a hand-edited filter gets a one-line hint' '[ "$(grep -c "bundles the downloaded maps" "$T/err")" = 1 ]'
-rm -rf "$g/maps"
-mk "$pre, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"
+check 'filters: a line it cannot parse is kept and gets the hint' 'grep -qxF "exclude_filter=PackedStringArray(\"a\")" "$cfg" && [ "$(grep -c "cannot read" "$T/err")" = 1 ]'
+rm -rf "$g/maps"; mk "docs/*"
 set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
-check 'filters: a current filter is left alone, no hint' '! grep -q "maps" "$T/err" && grep -c "maps/imported_dm" "$cfg" | grep -qx 1'
+check 'filters: a game without maps/imported is left alone' '! grep -q "maps/imported" "$cfg" && [ ! -s "$T/err" ]'
 d9="$T/dgame"; mkdir -p "$d9"; git -C "$d9" init -q
 set_export_preset "$d9" "Linux x86_64" /t >/dev/null 2>&1
 check 'filters: the default preset leaves out the map folders' 'grep -q "^exclude_filter=.*maps/imported/\*, maps/imported_dm/\*" "$d9/export_presets.cfg"'
