@@ -180,5 +180,53 @@ check 'play: an unknown game exits 2' "[ $? = 2 ]"
 (list_games() { :; }; find_godot() { return 1; }; export_game arena) >/dev/null 2>"$T/err"
 check 'export: no Godot is refused' "[ $? = 3 ] && grep -q 'Godot not found' \"\$T/err\""
 
+# The delivered map folders are hidden from the import and the export, then put back.
+mkdir -p "$PROJECTS_DIR/mg-pong" "$T/mapsrc/m1" "$T/mapsrc2/m2" "$PROJECTS_DIR/mg-pong/maps"
+echo tex > "$T/mapsrc/m1/a.png"; echo tex > "$T/mapsrc2/m2/b.png"
+ln -s "$T/mapsrc" "$PROJECTS_DIR/mg-pong/maps/imported"          # a link, as on Linux and with symlinks on Windows
+cp -r "$T/mapsrc2" "$PROJECTS_DIR/mg-pong/maps/imported_dm"       # a copy, as a Windows checkout without link rights
+cat > "$T/fakegodot" <<'FAKE'
+#!/bin/sh
+# records which map folders a Godot scan would see, then writes the executable on export
+p=""; while [ $# -gt 0 ]; do case "$1" in --path) p="$2"; shift ;; --import) m=import ;; --export-release) m=export; out="$3"; shift 2 ;; esac; shift; done
+echo "$m $(ls "$p/maps" | tr '\n' ' ')" >> "$FAKELOG"
+[ "$m" = export ] && echo exe > "$out"
+exit 0
+FAKE
+chmod +x "$T/fakegodot"
+godot_tag() { echo 9.9.9-stable; }; get_export_templates() { echo /t; }; set_export_preset() { return 0; }
+export_natives() { :; }; export_runtime_natives() { :; }; bundle_runtime_natives() { return 0; }
+find_godot() { echo "$T/fakegodot"; }; list_games() { :; }
+export FAKELOG="$T/godotlog"; : > "$FAKELOG"
+GS_IMPORT_MAPS= export_game mg-pong >/dev/null 2>"$T/err"; rc=$?
+check 'maps hidden: the export succeeds' '[ "$rc" = 0 ] && [ -s "$PROJECTS_DIR/mg-pong/build/linux/mg-pong.x86_64" ]'
+check 'maps hidden: the import sees no map folder' '[ "$(grep "^import" "$FAKELOG")" = "import " ]'
+check 'maps hidden: the export sees none either' '[ "$(grep "^export" "$FAKELOG")" = "export " ]'
+check 'maps hidden: the link is back' '[ -L "$PROJECTS_DIR/mg-pong/maps/imported" ] && [ -f "$PROJECTS_DIR/mg-pong/maps/imported/m1/a.png" ]'
+check 'maps hidden: the copy is back' '[ -f "$PROJECTS_DIR/mg-pong/maps/imported_dm/m2/b.png" ]'
+check 'maps hidden: nothing is left hidden' '[ "$(ls -A "$PROJECTS_DIR/mg-pong/maps")" = "imported
+imported_dm" ]'
+check 'maps hidden: the maps repo got no file' '[ "$(ls -A "$T/mapsrc")" = m1 ]'
+# A failed export puts them back too.
+printf '#!/bin/sh\nexit 1\n' > "$T/failgodot"; chmod +x "$T/failgodot"
+find_godot() { echo "$T/failgodot"; }
+export_game mg-pong >/dev/null 2>&1; rc=$?
+check 'maps hidden: a failed export fails' '[ "$rc" != 0 ]'
+check 'maps hidden: and still puts them back' '[ -L "$PROJECTS_DIR/mg-pong/maps/imported" ] && [ -d "$PROJECTS_DIR/mg-pong/maps/imported_dm" ]'
+# A crash left them hidden: the next export restores them first.
+mv "$PROJECTS_DIR/mg-pong/maps/imported" "$PROJECTS_DIR/mg-pong/maps/.imported.gs-export-hidden"
+restore_map_folders "$PROJECTS_DIR/mg-pong"
+check 'maps hidden: a leftover is restored' '[ -L "$PROJECTS_DIR/mg-pong/maps/imported" ]'
+# GS_IMPORT_MAPS=1 keeps them visible.
+find_godot() { echo "$T/fakegodot"; }; : > "$FAKELOG"
+GS_IMPORT_MAPS=1 export_game mg-pong >/dev/null 2>&1
+check 'maps visible: GS_IMPORT_MAPS=1 leaves them for the import' '[ "$(grep "^import" "$FAKELOG")" = "import imported imported_dm " ]'
+check 'maps visible: and for the export' '[ "$(grep "^export" "$FAKELOG")" = "export imported imported_dm " ]'
+# A game without the folders is untouched.
+mkdir -p "$PROJECTS_DIR/game-fatal-contact"; : > "$FAKELOG"
+export_game fatal-contact >/dev/null 2>&1
+check 'maps hidden: a game with no map folders exports' '[ -s "$PROJECTS_DIR/game-fatal-contact/build/linux/game-fatal-contact.x86_64" ] && [ ! -e "$PROJECTS_DIR/game-fatal-contact/maps" ]'
+check 'docs name GS_IMPORT_MAPS' 'grep -q GS_IMPORT_MAPS "$H/README.md" "$H"/docs/*.md'
+
 echo "test_export (sh): $pass passed, $fail failed"
 [ "$fail" = 0 ]

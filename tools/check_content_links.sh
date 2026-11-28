@@ -21,7 +21,9 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
 
-plan() { GS_PROJECTS="$tmp/empty" GS_PLAN_FROM="$sib" "$here/bootstrap.sh" --plan "$@" 2>&1; }
+# The fc map packs are delivered lazily and skipped unless asked for; checks run with them.
+plan() { GS_FETCH_MAPS=1 GS_PROJECTS="$tmp/empty" GS_PLAN_FROM="$sib" "$here/bootstrap.sh" --plan "$@" 2>&1; }
+plan_default() { GS_FETCH_MAPS= GS_PROJECTS="$tmp/empty" GS_PLAN_FROM="$sib" "$here/bootstrap.sh" --plan "$@" 2>&1; }
 mkdir -p "$tmp/empty"
 
 listed() { grep -v '^[[:space:]]*#' "$tsv" | cut -f1 | grep -qxF "$1"; }
@@ -109,6 +111,10 @@ out="$(plan)"
 out="$(plan game-fatal-contact)"   # an old name selects the renamed game
 grep -qx 'clone game-fatal-contact' <<< "$out" && grep -qx 'clone fc-surf-dm-maps' <<< "$out" && grep -qx 'clone gs-core' <<< "$out" \
     && ! grep -qx 'clone mg-wipeout' <<< "$out" || bad "one game: want game-fatal-contact, its maps and addons, no other game"
+out="$(plan_default game-fatal-contact)"
+grep -qx 'clone game-fatal-contact' <<< "$out" && ! grep -qE 'fc-(surf-)?dm-maps' <<< "$out" || bad "lazy maps: default plan fetched or linked fc map packs"
+out="$(GS_FETCH_MAPS= GS_PROJECTS="$tmp/empty" GS_PLAN_FROM="$sib" "$here/bootstrap.sh" --plan --with-maps game-fatal-contact 2>&1)"
+grep -qx 'clone fc-surf-dm-maps' <<< "$out" || bad "--with-maps did not clone fc-surf-dm-maps"
 out="$(plan fc --games wipeout)"
 grep -qx 'clone mg-wipeout-maps' <<< "$out" && grep -qx 'clone fc-surf-dm-maps' <<< "$out" || bad "short names / --games selection"
 out="$(plan zees-games)"

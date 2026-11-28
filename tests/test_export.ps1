@@ -11,7 +11,7 @@ foreach ($e in $errors) { Write-Host "  $($e.Extent.StartLineNumber): $($e.Messa
 foreach ($p in 'Export', 'PlayExport', 'PlayArgs') {
     Check "param -$p exists" ([bool]($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $p }))
 }
-$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Get-ExportPlayArgs'
+$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
 $funcs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)
 foreach ($w in $wanted) {
     $f = $funcs | Where-Object { $_.Name -eq $w } | Select-Object -First 1
@@ -150,6 +150,22 @@ $d = @(Get-ExportPlayArgs '+bot_quota 16  --map dm_atrium')
 Check 'play args: the given ones come last' (($d[-4..-1] -join ' ') -eq '+bot_quota 16 --map dm_atrium' -and $d[0] -eq '--' -and $d.Count -eq 12)
 Check 'play args: FC under its old name' ((@(Get-ExportPlayArgs '' 'game-fatal-contact') -join ' ') -eq '-- --offline +bot_quota 8 +profiler_overlay 1 +profiler_record_seconds 60')
 Check 'play args: any other game only --offline and the given ones' ((@(Get-ExportPlayArgs '--map x' 'game-playlot') -join ' ') -eq '-- --offline --map x')
+
+# The delivered map folders are hidden from the import and export, then put back.
+$mg = Join-Path $env:T 'mapgame'
+New-Item -ItemType Directory -Force -Path (Join-Path $mg 'maps/imported/m1'), (Join-Path $mg 'maps/imported_dm/m2') | Out-Null
+$script:mapFolders = @('maps/imported', 'maps/imported_dm')
+$env:GS_IMPORT_MAPS = ''
+Hide-MapFolders $mg
+Check 'maps hidden: neither folder is visible' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory | Where-Object { $_.Name -notlike '.*' }).Count -eq 0)
+Check 'maps hidden: both are kept under a dot-name' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory -Force | Where-Object { $_.Name -like '.*.gs-export-hidden' }).Count -eq 2)
+Restore-MapFolders $mg
+Check 'maps hidden: both are back' ((Test-Path (Join-Path $mg 'maps/imported/m1')) -and (Test-Path (Join-Path $mg 'maps/imported_dm/m2')))
+Check 'maps hidden: nothing left hidden' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory -Force).Count -eq 2)
+$env:GS_IMPORT_MAPS = '1'
+Hide-MapFolders $mg
+Check 'maps visible: GS_IMPORT_MAPS=1 hides nothing' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory).Count -eq 2)
+$env:GS_IMPORT_MAPS = ''
 
 Write-Host "test_export: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

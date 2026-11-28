@@ -50,6 +50,7 @@ Name what you want and it brings what that needs, and nothing else.
 | `--games`, `--addons` (`-Games`, `-Addons`) | Select by kind. |
 | `--no-deps` (`-NoDeps`) | Do not bring dependencies. |
 | `--min` (`-Min`) | Base repository and addons only, no content packs. |
+| `--with-maps` (`-WithMaps`, or `GS_FETCH_MAPS=1`) | Also clone and link the Fatal Contact map packs (`fc-dm-maps`, `fc-surf-dm-maps`, 1.2 GB). By default they are left out: the game fetches a map's pack from the CDN when you pick it. Needed for map editing and the offline map suites. |
 | `--plan` (`-Plan`) | Show what would be cloned and linked. |
 | `--import` (`-Import`) | Import every selected game headless (the editor can crash on its own first import). |
 | `--discard-generated` (`-DiscardGenerated`) | Restore editor-rewritten `.import` and `.uid` files so a blocked update can continue. |
@@ -72,6 +73,8 @@ Set `GS_GIT_BASE` to clone from somewhere other than GitHub.
 You need no server and no downloads. Every game plays offline when no dedicated server is attached (Fatal Contact gives you bots on a map, other games a map and a timer). You need Godot 4.7 on `PATH`, `GODOT` pointing at it, or `./bootstrap.sh --get-godot` (`.\bootstrap.ps1 -GetGodot`), which downloads the latest stable release.
 
 To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed.
+
+While exporting, `maps/imported` and `maps/imported_dm` (present only after `--with-maps`) are renamed out of the way so Godot's import does not scan hundreds of maps; they are restored afterwards, even if the export fails. Set `GS_IMPORT_MAPS=1` to import and export them.
 
 ### Maps you converted yourself
 

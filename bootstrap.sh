@@ -22,6 +22,7 @@
 #   ./bootstrap.sh --full-clones         clone asset repos (*-maps, *-pack, projects.tsv's bootstrap-blobless list) with full history too; by default they are blobless (history fetched on demand), several times faster
 #   ./bootstrap.sh --fetch-jobs N        content downloads in flight at once (default 8; GS_FETCH_JOBS; 0 = unlimited, 1 = one at a time)
 #   ./bootstrap.sh --jobs N              repositories synced and games imported at once (default: the CPU count; GS_JOBS; 1 = one at a time)
+#   ./bootstrap.sh --with-maps           also clone and link the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB, 187 maps); by default they are left out, the game fetches a map's pack when it is picked (GS_FETCH_MAPS=1). Needed for map editing and the offline map suites
 #   ./bootstrap.sh --import              import every game headless (the editor can crash on a first import); --only narrows it
 #   ./bootstrap.sh --get-godot          download the latest stable Godot into .godot-bin beside this script; with --import, a selection or --discard-generated it carries on (sync, link, then import)
 #   ./bootstrap.sh --discard-generated   when an update is blocked, restore every modified .import/.uid file and retry
@@ -384,6 +385,15 @@ PLAN=0
 PLAN_FROM="${GS_PLAN_FROM:-}"
 
 listed() { projects | grep -qxF "$1"; }
+# Map repositories whose maps the game delivers at run time (FcMaps.mount_delivered fetches a
+# pack from the CDN when a map is picked in Solo), so a sync neither clones nor links them
+# unless --with-maps / GS_FETCH_MAPS=1 asks (map editing, offline map suites, CI that tests
+# the maps). A repository named on the command line is still synced. The other games' maps
+# repositories are their content and stay as they were.
+LAZY_MAP_REPOS="fc-dm-maps fc-surf-dm-maps"
+lazy_map_repo() { [ "${GS_FETCH_MAPS:-}" = 1 ] && return 1; case " $LAZY_MAP_REPOS " in *" $1 "*) return 0 ;; esac; return 1; }
+# projects(), less the lazily delivered map repositories: what a sync of everything covers.
+default_projects() { local p; projects | while read -r p; do lazy_map_repo "$p" || echo "$p"; done; }
 
 # A name as typed -> the projects it means, or nothing.
 resolve_name() {
@@ -425,7 +435,7 @@ deps_of() {
 # --no-deps) everything it needs that is already on disk, in projects.tsv order.
 # A sync calls sync_selected instead, which clones as it goes.
 selected() {
-    [ ${#ONLY[@]} -eq 0 ] && { projects; return; }
+    [ ${#ONLY[@]} -eq 0 ] && { default_projects; return; }
     local -A seen=(); local queue=("${ONLY[@]}") p d
     while [ ${#queue[@]} -gt 0 ]; do
         p="${queue[0]}"; queue=("${queue[@]:1}")
@@ -441,7 +451,7 @@ selected() {
 # in for it are sources to copy from, and filling their own addons/ folders too would
 # be most of the work and, under --copy, most of the disk.
 link_targets() {
-    [ ${#ONLY[@]} -eq 0 ] && { projects; return; }
+    [ ${#ONLY[@]} -eq 0 ] && { default_projects; return; }
     printf '%s\n' "${ONLY[@]}"
 }
 
@@ -467,7 +477,7 @@ par_each() {
 
 sync_selected() {
     if [ ${#ONLY[@]} -eq 0 ]; then
-        local all=(); mapfile -t all < <(projects)
+        local all=(); mapfile -t all < <(default_projects)
         par_each sync_repo "${all[@]}"; return
     fi
     # Dependencies are only known once a project is on disk, so it goes in waves: sync
@@ -1104,7 +1114,10 @@ content_links_for() {
     local path src
     # The source through canon: games may still name a legacy id (airdrift-maps/maps, legacy id), which is airdrift-maps.
     while IFS=$'\t' read -r path src; do
-        [ -n "$path" ] && printf '%s\t%s\n' "$path" "$(canon_path "$src")"
+        [ -n "$path" ] || continue
+        lazy_map_repo "$(canon "${src%%/*}")" && continue
+        src="$(canon_path "$src")"
+        printf '%s\t%s\n' "$path" "$src"
     done < <(awk '/^# bootstrap-link: /{src=$3; next} src!="" && /^\//{print $0 "\t" src} {src=""}' "$gi")
 }
 
@@ -1650,8 +1663,53 @@ bundle_runtime_natives() {
     done <<< "$(export_runtime_natives "$dir" "$os")"
 }
 
+# The delivered map folders stay out of the export's import. exclude_filter only keeps them
+# out of the pck: Godot still scans and imports every texture, lightmap and model under
+# res://maps/imported and res://maps/imported_dm (1.2 GB, ~190 maps), which made a first
+# import last 15+ minutes for a build that never ships them. So for the import and the export
+# the folders are renamed to a dot-name Godot does not scan (a .gdignore inside would be
+# written into the maps repo's working tree), and renamed back afterwards, whether the
+# export worked or not. GS_IMPORT_MAPS=1 leaves them visible (the import then covers the
+# maps); a game run from source never goes through here.
+MAP_FOLDERS=(maps/imported maps/imported_dm)
+hide_map_folders() {
+    local dir="$1" f d h
+    [ "${GS_IMPORT_MAPS:-}" = 1 ] && return 0
+    for f in "${MAP_FOLDERS[@]}"; do
+        d="$dir/$f"; h="$(dirname "$d")/.$(basename "$d").gs-export-hidden"
+        # A crashed earlier export left it hidden: put it back first.
+        if { [ -e "$h" ] || [ -L "$h" ]; } && ! [ -e "$d" ] && ! [ -L "$d" ]; then mv -- "$h" "$d"; fi
+        if [ -e "$d" ] || [ -L "$d" ]; then
+            if [ -e "$h" ] || [ -L "$h" ]; then echo "${YLW}$h exists beside $d; leaving $d visible to the import${OFF}" >&2
+            else mv -- "$d" "$h" && echo "${DIM}$f is hidden from the import and export (GS_IMPORT_MAPS=1 keeps it)${OFF}" >&2; fi
+        fi
+    done
+}
+restore_map_folders() {
+    local dir="$1" f d h
+    for f in "${MAP_FOLDERS[@]}"; do
+        d="$dir/$f"; h="$(dirname "$d")/.$(basename "$d").gs-export-hidden"
+        if [ -e "$h" ] || [ -L "$h" ]; then
+            if [ -e "$d" ] || [ -L "$d" ]; then echo "${YLW}$d is back already; $h stays${OFF}" >&2
+            else mv -- "$h" "$d"; fi
+        fi
+    done
+}
+
 # Export one game as a release build into <game>/build/linux.
 export_game() {
+    local want="$1" proj dir rc
+    proj="$(resolve_game "$want")" || { echo "${RED}no such game: $want${OFF}" >&2; list_games >&2; return 2; }
+    dir="$PROJECTS_DIR/$proj"
+    [ -d "$dir" ] || { echo "${RED}$proj is not cloned yet. Run ./bootstrap.sh first.${OFF}" >&2; return 2; }
+    # A subshell, so its trap puts the folders back on every way out, Ctrl-C included.
+    ( trap 'restore_map_folders "$dir"' EXIT; trap 'exit 130' INT TERM; hide_map_folders "$dir"; export_game_run "$want" )
+    rc=$?
+    restore_map_folders "$dir"
+    return $rc
+}
+
+export_game_run() {
     local want="$1" proj dir bin tag template exe out log ext lib f missing=0 cap=()
     proj="$(resolve_game "$want")" || { echo "${RED}no such game: $want${OFF}" >&2; list_games >&2; return 2; }
     dir="$PROJECTS_DIR/$proj"
@@ -1752,6 +1810,7 @@ while [ $# -gt 0 ]; do
         --discard-generated) DISCARD_GEN=1 ;;
         --get-godot) GET_GODOT=1 ;;
         --import)  DO_IMPORT=1 ;;
+        --with-maps) export GS_FETCH_MAPS=1 ;;
         --min)     MIN=1 ;;
         --zees-games-min) MIN=1; positional="$positional,zees-games" ;;
         --plan|--dry-run) PLAN=1 ;;

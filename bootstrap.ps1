@@ -30,6 +30,7 @@
         .\bootstrap.ps1 zees-games             every game, with the addons and content it needs
         .\bootstrap.ps1 -ZeesGamesMin          every game, base repository + addons only
         .\bootstrap.ps1 mg-wipeout -Min        -Min: no maps, weapon, monster or other content packs
+        .\bootstrap.ps1 -WithMaps             also the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB), left out by default; the game fetches a map when it is picked (or $env:GS_FETCH_MAPS = '1')
         .\bootstrap.ps1 -Plan [selection]      print what would be cloned and linked, change nothing
 
     -Only works with every mode (sync, -Links, -Status). A name is a project
@@ -115,6 +116,7 @@ param(
     [switch]$Import,
     [switch]$GetGodot,
     [switch]$Min,
+    [switch]$WithMaps,
     [switch]$ZeesGamesMin,
     [switch]$Plan,
     [switch]$TrustDevCa,
@@ -272,6 +274,15 @@ function Get-Projects {
         }
 }
 
+# Map repositories whose maps the game delivers at run time (FcMaps.mount_delivered fetches a
+# pack from the CDN when a map is picked in Solo): a sync neither clones nor links them unless
+# -WithMaps / $env:GS_FETCH_MAPS = '1' asks (map editing, offline map suites, CI that tests the
+# maps). A repository named on the command line is still synced. bootstrap.sh's lazy_map_repo.
+$script:lazyMapRepos = @('fc-dm-maps', 'fc-surf-dm-maps')
+function Test-LazyMap ($n) { ($env:GS_FETCH_MAPS -ne '1') -and ($script:lazyMapRepos -contains $n) }
+# Get-Projects, less the lazily delivered map repositories: what a sync of everything covers.
+function Get-DefaultProjects { Get-Projects | Where-Object { -not (Test-LazyMap $_.Name) } }
+
 # Asset repositories cloned blobless (history's file contents fetched on demand): *-maps and
 # *-pack by name, the rest named on projects.tsv's "# bootstrap-blobless:" lines.
 # -FullClones / GS_FULL_CLONES=1 opts out. bootstrap.sh's clone_filter is the same rule.
@@ -417,7 +428,7 @@ function Get-ContentRepos ($proj) {
     $gi = Get-GitignorePath $proj
     if (-not (Test-Path $gi)) { return @() }
     Get-Content $gi | ForEach-Object {
-        if ($_ -match '^# bootstrap-link: ([^/\s]+)') { Get-Canon $Matches[1] }
+        if ($_ -match '^# bootstrap-link: ([^/\s]+)') { $c = Get-Canon $Matches[1]; if (-not (Test-LazyMap $c)) { $c } }
     }
 }
 
@@ -430,8 +441,8 @@ function Get-Deps ($proj) {
 # -Sync, each one is cloned or pulled as it is reached, so its needs can be read.
 function Get-Selected ([switch]$Sync) {
     if ($script:selection.Count -eq 0) {
-        if ($Sync) { Sync-Many @(Get-Projects) }
-        return @(Get-Projects | ForEach-Object { $_.Name })
+        if ($Sync) { Sync-Many @(Get-DefaultProjects) }
+        return @(Get-DefaultProjects | ForEach-Object { $_.Name })
     }
     # Dependencies are only known once a repository is on disk, so this goes in waves:
     # sync everything queued (at most -Jobs at once), read what each names, queue what is new.
@@ -453,7 +464,7 @@ function Get-Selected ([switch]$Sync) {
 # in for it are sources to copy from, and filling their own addons folders too would
 # be most of the work and most of the disk.
 function Get-LinkTargets {
-    if ($script:selection.Count -eq 0) { return @(Get-Projects | ForEach-Object { $_.Name }) }
+    if ($script:selection.Count -eq 0) { return @(Get-DefaultProjects | ForEach-Object { $_.Name }) }
     return $script:selection
 }
 
@@ -1224,7 +1235,7 @@ function Link-Content ($proj) {
     if (-not (Test-Path $gi)) { return }
     $src = $null
     foreach ($line in Get-Content $gi) {
-        if ($line -match '^# bootstrap-link: (\S+)(\s+ci)?\s*$') { $src = Get-OnDiskPath $Matches[1]; continue }
+        if ($line -match '^# bootstrap-link: (\S+)(\s+ci)?\s*$') { $src = Get-OnDiskPath $Matches[1]; if (Test-LazyMap (Get-Canon (($src -split '/')[0]))) { $src = $null }; continue }
         if ($src -and $line -match '^/(.+?)/?\s*$') {
             $path   = $Matches[1] -replace '/', '\'
             $target = Join-Path $projectsDir ($src -replace '/', '\')
@@ -1839,11 +1850,53 @@ function Get-ExportPlayArgs ($extra, $proj = 'game-fatal-contact') {
 }
 
 # Export one game as a release build into <game>\build\windows. Returns $true or $false.
+# The delivered map folders stay out of the export's import. exclude_filter only keeps them
+# out of the pck: Godot still scans and imports every texture, lightmap and model under
+# res://maps/imported and res://maps/imported_dm (1.2 GB, ~190 maps), which made a first
+# import last 15+ minutes for a build that never ships them. So for the import and the export
+# the folders (a link or a copy) are renamed to a dot-name Godot does not scan, and renamed
+# back afterwards, whether the export worked or not. $env:GS_IMPORT_MAPS = '1' leaves them
+# visible; a game run from source never goes through here.
+$script:mapFolders = @('maps/imported', 'maps/imported_dm')
+function Get-MapHiddenPath ($dir, $f) {
+    $d = Join-Path $dir $f
+    Join-Path (Split-Path $d -Parent) ('.' + (Split-Path $d -Leaf) + '.gs-export-hidden')
+}
+function Test-PathOrLink ($p) { [bool](Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue) }
+function Hide-MapFolders ($dir) {
+    if ($env:GS_IMPORT_MAPS -eq '1') { return }
+    foreach ($f in $script:mapFolders) {
+        $d = Join-Path $dir $f; $h = Get-MapHiddenPath $dir $f
+        # A crashed earlier export left it hidden: put it back first.
+        if ((Test-PathOrLink $h) -and -not (Test-PathOrLink $d)) { Move-Item -LiteralPath $h -Destination $d }
+        if (Test-PathOrLink $d) {
+            if (Test-PathOrLink $h) { Say 'export' "$h exists beside $d; leaving $d visible to the import"; continue }
+            try { Move-Item -LiteralPath $d -Destination $h -ErrorAction Stop; Say 'export' "$f is hidden from the import and export (`$env:GS_IMPORT_MAPS = '1' keeps it)" }
+            catch { Say 'export' "could not hide $d ($($_.Exception.Message)); the import will scan it" }
+        }
+    }
+}
+function Restore-MapFolders ($dir) {
+    foreach ($f in $script:mapFolders) {
+        $d = Join-Path $dir $f; $h = Get-MapHiddenPath $dir $f
+        if (Test-PathOrLink $h) {
+            if (Test-PathOrLink $d) { Say 'export' "$d is back already; $h stays" }
+            else { Move-Item -LiteralPath $h -Destination $d }
+        }
+    }
+}
+
 function Export-Game ($want) {
     $proj = Resolve-Game $want
     if (-not $proj) { Write-Host "no such game: $want" -ForegroundColor Red; List-Games; return $false }
     $dir = Join-Path $projectsDir $proj
     if (-not (Test-Path $dir)) { Write-Host "$proj is not cloned yet. Run .\bootstrap.ps1 first." -ForegroundColor Red; return $false }
+    # try/finally puts the folders back on every way out, Ctrl-C included.
+    try { Hide-MapFolders $dir; return (Export-GameRun $want $proj $dir) }
+    finally { Restore-MapFolders $dir }
+}
+
+function Export-GameRun ($want, $proj, $dir) {
     $bin = Find-Godot
     if (-not $bin) { Write-Host 'Godot was not found. Run .\bootstrap.ps1 -GetGodot, or set $env:GODOT to the executable.' -ForegroundColor Red; return $false }
     $tag = Get-GodotTag $bin
@@ -2039,6 +2092,7 @@ function New-ContentKeys {
 # quietly mean "everything", the opposite of what was asked.
 $script:selection = @()
 $script:minMode = [bool]($Min -or $ZeesGamesMin)
+if ($WithMaps) { $env:GS_FETCH_MAPS = '1' }
 function Add-Selection ($flag, $kind, $list) {
     foreach ($n in @($list | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })) {
         $hit = @(Resolve-Name $n)
@@ -2078,7 +2132,7 @@ function Show-Plan {
         if (-not (Test-Path $gi)) { continue }
         $src = $null
         foreach ($line in Get-Content $gi) {
-            if ($line -match '^# bootstrap-link: (\S+)(\s+ci)?\s*$') { $src = Get-OnDiskPath $Matches[1]; continue }
+            if ($line -match '^# bootstrap-link: (\S+)(\s+ci)?\s*$') { $src = Get-OnDiskPath $Matches[1]; if (Test-LazyMap (Get-Canon (($src -split '/')[0]))) { $src = $null }; continue }
             if ($src -and $line -match '^/(.+?)/?\s*$') { Write-Output "link $p content $($Matches[1]) -> $src" }
             $src = $null
         }
