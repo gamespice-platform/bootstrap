@@ -31,6 +31,7 @@
         .\bootstrap.ps1 -ZeesGamesMin          every game, base repository + addons only
         .\bootstrap.ps1 mg-wipeout -Min        -Min: no maps, weapon, monster or other content packs
         .\bootstrap.ps1 -WithMaps             also the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB), left out by default; the game fetches a map when it is picked (or $env:GS_FETCH_MAPS = '1')
+        .\bootstrap.ps1 -MapGet fc-dm-maps/cp-orange-x3,dm-lava@1.0.1   fetch just those maps into <game>\maps\dev (also --map-get owner/pack/map ...); quote a spec only if it holds a leading @ or a space, `orange_x3@latest` works bare; -MapVersion V; no map = replay maps.dev.lock; -Games G picks the game
         .\bootstrap.ps1 -Plan [selection]      print what would be cloned and linked, change nothing
 
     -Only works with every mode (sync, -Links, -Status). A name is a project
@@ -124,6 +125,8 @@ param(
     [string[]]$Addons = @(),
     [string]$Play,
     [string]$Export,
+    [string[]]$MapGet = @(),
+    [string]$MapVersion = '',
     [string]$PlayExport,
     [string]$PlayArgs = '',
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
@@ -1664,7 +1667,7 @@ function Get-DefaultExportPreset ($proj, $preset, $idx) {
         'advanced_options=false', 'dedicated_server=false', 'custom_features=""',
         'export_filter="all_resources"',
         'include_filter="*.json, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"',
-        'exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"',
+        'exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, maps/dev/*, export_presets*.cfg"',
         "export_path=`"$path`"", 'encryption_include_filters=""', 'encryption_exclude_filters=""',
         'seed=0', 'encrypt_pck=false', 'encrypt_directory=false', 'script_export_mode=2', '',
         "[preset.$idx.options]", '', 'custom_template/debug=""', 'custom_template/release=""',
@@ -1697,14 +1700,14 @@ function Hide-ExportPresets ($dir) {
 # it cannot parse only gets a hint.
 function Update-ExportFilters ($dir) {
     $cfg = Join-Path $dir 'export_presets.cfg'
-    if (-not ((Test-Path $cfg) -and (Test-Path (Join-Path $dir 'maps/imported')))) { return }
+    if (-not ((Test-Path $cfg) -and ((Test-Path (Join-Path $dir 'maps/imported')) -or (Test-Path (Join-Path $dir 'maps/dev'))))) { return }
     $raw = [IO.File]::ReadAllText($cfg)
     $changed = $false; $bad = $false
     $out = [regex]::Replace($raw, '(?m)^(?<pre>[ \t]*exclude_filter[ \t]*=[ \t]*")(?<val>[^\r\n]*?)(?<post>"[ \t]*)(?=\r?$)', {
         param($m)
         $val = $m.Groups['val'].Value
         $have = @($val -split ',' | ForEach-Object { $_.Trim() })
-        $miss = @('maps/imported/*', 'maps/imported_dm/*' | Where-Object { $have -notcontains $_ })
+        $miss = @('maps/imported/*', 'maps/imported_dm/*', $(if (Test-Path (Join-Path $dir 'maps/dev')) { 'maps/dev/*' }) | Where-Object { $_ } | Where-Object { $have -notcontains $_ })
         if ($miss.Count -eq 0) { return $m.Value }
         $script:changed = $true
         $val = $val.TrimEnd()
@@ -1857,7 +1860,7 @@ function Get-ExportPlayArgs ($extra, $proj = 'game-fatal-contact') {
 # the folders (a link or a copy) are renamed to a dot-name Godot does not scan, and renamed
 # back afterwards, whether the export worked or not. $env:GS_IMPORT_MAPS = '1' leaves them
 # visible; a game run from source never goes through here.
-$script:mapFolders = @('maps/imported', 'maps/imported_dm')
+$script:mapFolders = @('maps/imported', 'maps/imported_dm', 'maps/dev')
 function Get-MapHiddenPath ($dir, $f) {
     $d = Join-Path $dir $f
     Join-Path (Split-Path $d -Parent) ('.' + (Split-Path $d -Leaf) + '.gs-export-hidden')
@@ -1884,6 +1887,76 @@ function Restore-MapFolders ($dir) {
             else { Move-Item -LiteralPath $h -Destination $d }
         }
     }
+}
+
+# --- Single maps (-MapGet / --map-get) ---------------------------------------
+# See bootstrap.sh's map_get: each map is its own entry of its pack repo's content.lock.json, so one map is fetched with
+# tools\fetch_lock.ps1 unchanged; tools\map_get.py (shared with bootstrap.sh, needs Python 3 on PATH) resolves the names and
+# writes the lock. Fetched into <game>\maps\dev, recorded in <game>\maps.dev.lock, both git-excluded.
+function Get-MapLock ($repo) {
+    $local = Join-Path $projectsDir "$repo\content.lock.json"
+    if (Test-Path $local) { return $local }
+    $cache = Join-Path $projectsDir ".map-locks\$repo"
+    $p = Get-Projects | Where-Object { $_.Name -eq $repo } | Select-Object -First 1
+    if (-not $p) { return $null }
+    $url = ConvertTo-HttpsUrl $p.Url
+    if (Test-Path (Join-Path $cache '.git')) { git -C $cache pull -q --ff-only 2>&1 | Out-Null }
+    else {
+        New-Item -ItemType Directory -Force -Path (Join-Path $projectsDir '.map-locks') | Out-Null
+        git clone -q --depth 1 --filter=blob:none --no-checkout $url $cache 2>&1 | Out-Null
+        git -C $cache sparse-checkout set --no-cone /content.lock.json 2>&1 | Out-Null
+        git -C $cache checkout -q 2>&1 | Out-Null
+    }
+    $f = Join-Path $cache 'content.lock.json'
+    if (Test-Path $f) { return $f }
+    return $null
+}
+function Invoke-MapGet ($specs) {
+    $game = $env:GS_MAP_GAME
+    if (-not $game) { $game = @($script:selection | Where-Object { $g = $_; @(Get-Games | Where-Object { $_.Name -eq $g }).Count -gt 0 })[0] }
+    if (-not $game) { $game = 'game-fatal-contact' }
+    $dir = Join-Path $projectsDir $game
+    if (-not (Test-Path $dir)) { Write-Host "map-get: $game is not cloned under $projectsDir (run .\bootstrap.ps1 $game first, or name the game with -Games)" -ForegroundColor Red; return $false }
+    $py = @('python3', 'python', 'py' | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue })[0]
+    if (-not $py) { Write-Host 'map-get: Python 3 is required (tools\map_get.py)' -ForegroundColor Red; return $false }
+    $repoArgs = @()
+    if ($specs.Count -gt 0) {
+        foreach ($r in $script:lazyMapRepos) {
+            $lk = Get-MapLock $r
+            if (-not $lk) { Write-Host "map-get: cannot get $r's content.lock.json (offline? clone it with -WithMaps)" -ForegroundColor Red; return $false }
+            $own = (ConvertTo-HttpsUrl (Get-Projects | Where-Object { $_.Name -eq $r } | Select-Object -First 1).Url) -replace '^https://[^/]+/', '' -replace '/.*$', ''
+            $repoArgs += @('--repo', "$r=$lk=$own")
+        }
+    }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("gs-map-get-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        $pyArgs = @('-I', (Join-Path $repoDir 'tools\map_get.py'), '--game', $dir, '--out', $work, '--version', $MapVersion) + $repoArgs + @($specs)
+        if ($py -eq 'py') { $pyArgs = @('-3') + $pyArgs }
+        $out = & $py @pyArgs
+        if ($LASTEXITCODE -ne 0) { return $false }
+        if ($specs.Count -eq 0 -or $MapVersion -or (@($specs | Where-Object { $_ -match '@' }).Count -gt 0)) { if (-not $env:GS_CDN_PIN) { $env:GS_CDN_PIN = '1' } }
+        $failedFetch = $false
+        foreach ($line in @($out)) {
+            $f = "$line" -split "`t"
+            if ($f[0] -ne 'LOCK') { continue }
+            Say 'map-get' "fetching from $($f[2]) into $game\maps\dev"
+            & (Join-Path $repoDir 'tools\fetch_lock.ps1') $f[1] -Root $dir
+            if ($LASTEXITCODE -ne 0) { $failedFetch = $true }
+        }
+        if ($failedFetch) { Write-Host 'map-get: a version or map above could not be fetched: check the @version, or use latest' -ForegroundColor Red; return $false }
+        Copy-Item -Force (Join-Path $work 'maps.dev.lock.new') (Join-Path $dir 'maps.dev.lock')
+        $ex = (git -C $dir rev-parse --git-path info/exclude 2>$null)
+        if ($ex) {
+            if (-not [IO.Path]::IsPathRooted($ex)) { $ex = Join-Path $dir $ex }
+            New-Item -ItemType Directory -Force -Path (Split-Path $ex -Parent) | Out-Null
+            $have = if (Test-Path $ex) { @(Get-Content $ex) } else { @() }
+            foreach ($l in '/maps/dev', '/maps.dev.lock') { if ($have -notcontains $l) { Add-Content -Path $ex -Value $l } }
+        }
+        Update-ExportFilters $dir
+        Ok 'map-get' "recorded in $(Join-Path $dir 'maps.dev.lock')"
+        return $true
+    } finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
 
 function Export-Game ($want) {
@@ -2105,6 +2178,20 @@ function Add-Selection ($flag, $kind, $list) {
         $script:selection += $hit
     }
 }
+# --map-get SPEC... / --map-get=SPEC / --map-version V: the bootstrap.sh spelling, taken out of the leftover names.
+$mapGetAsked = $PSBoundParameters.ContainsKey('MapGet')
+$script:mapSpecs = @($MapGet | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$restNames = @(); $skipNext = $false; $inMapGet = $false
+foreach ($n in @($Names)) {
+    if ($skipNext) { $MapVersion = $n; $skipNext = $false; continue }
+    if ($n -eq '--map-get') { $mapGetAsked = $true; $inMapGet = $true; continue }
+    if ($n -like '--map-get=*') { $mapGetAsked = $true; $inMapGet = $false; $script:mapSpecs += $n.Substring(10); continue }
+    if ($n -eq '--map-version') { $skipNext = $true; $inMapGet = $false; continue }
+    if ($n -like '--map-version=*') { $MapVersion = $n.Substring(14); $inMapGet = $false; continue }
+    if ($inMapGet -and $n -notlike '-*') { $script:mapSpecs += $n; continue }
+    $inMapGet = $false; $restNames += $n
+}
+$Names = $restNames
 $namesAll = @($Names)
 if ($ZeesGamesMin) { $namesAll += 'zees-games' }
 Add-Selection '-Only' 'any' $Only
@@ -2155,6 +2242,7 @@ if ($Plan)        { Show-Plan; exit 0 }
 # Runs first so the rest of this run, including -Import, finds it.
 if ($GetGodot)    { if (-not (Get-GodotLatest)) { $script:failed = $true } }
 if ($Play)        { Play-Game $Play; exit 0 }
+if ($mapGetAsked) { if (-not (Invoke-MapGet @($script:mapSpecs))) { exit 1 }; exit 0 }
 if ($Export)      { if (-not (Export-Game $Export)) { exit 1 }; if (-not $PlayExport) { exit 0 } }
 if ($PlayExport)  { Play-Export $PlayExport; exit 0 }
 elseif ($List)    { List-Games; exit 0 }

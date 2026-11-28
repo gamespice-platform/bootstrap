@@ -96,6 +96,10 @@ check 'filters: a line it cannot parse is kept and gets the hint' 'grep -qxF "ex
 rm -rf "$g/maps"; mk "docs/*"
 set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
 check 'filters: a game without maps/imported is left alone' '! grep -q "maps/imported" "$cfg" && [ ! -s "$T/err" ]'
+mkdir -p "$g/maps/dev"; mk "docs/*"
+set_export_preset "$g" "Linux x86_64" /t 2>/dev/null
+check 'filters: maps/dev alone triggers and appends only maps/dev/*' 'grep -qxF "exclude_filter=\"docs/*, maps/imported/*, maps/imported_dm/*, maps/dev/*\"" "$cfg"'
+rm -rf "$g/maps"
 d9="$T/dgame"; mkdir -p "$d9"; git -C "$d9" init -q
 set_export_preset "$d9" "Linux x86_64" /t >/dev/null 2>&1
 check 'filters: the default preset leaves out the map folders' 'grep -q "^exclude_filter=.*maps/imported/\*, maps/imported_dm/\*" "$d9/export_presets.cfg"'

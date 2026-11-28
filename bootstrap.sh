@@ -22,6 +22,7 @@
 #   ./bootstrap.sh --full-clones         clone asset repos (*-maps, *-pack, projects.tsv's bootstrap-blobless list) with full history too; by default they are blobless (history fetched on demand), several times faster
 #   ./bootstrap.sh --fetch-jobs N        content downloads in flight at once (default 8; GS_FETCH_JOBS; 0 = unlimited, 1 = one at a time)
 #   ./bootstrap.sh --jobs N              repositories synced and games imported at once (default: the CPU count; GS_JOBS; 1 = one at a time)
+#   ./bootstrap.sh --map-get owner/pack/map[@ver]  fetch just those maps into <game>/maps/dev (gitignored, kept out of the export), recorded in maps.dev.lock; no map = replay it; --map-version V pins a spec without @; owner/pack = a whole pack; --games G picks the game (default game-fatal-contact)
 #   ./bootstrap.sh --with-maps           also clone and link the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB, 187 maps); by default they are left out, the game fetches a map's pack when it is picked (GS_FETCH_MAPS=1). Needed for map editing and the offline map suites
 #   ./bootstrap.sh --import              import every game headless (the editor can crash on a first import); --only narrows it
 #   ./bootstrap.sh --get-godot          download the latest stable Godot into .godot-bin beside this script; with --import, a selection or --discard-generated it carries on (sync, link, then import)
@@ -1375,6 +1376,73 @@ play_game() {
     exec "$bin" --path "$PROJECTS_DIR/$proj" -- --offline "${@:2}"
 }
 
+# --- Single maps (--map-get) -------------------------------------------------
+# The map packs are 1.2 GB; a map editor needs a few maps. --map-get fetches exactly those into
+# <game>/maps/dev/<map> (gitignored through .git/info/exclude, kept out of the export like maps/imported*)
+# and records them in <game>/maps.dev.lock so a rerun, or a bare --map-get, gives the same files.
+# Each map is already its own entry of its pack repo's content.lock.json (id gamemann/<map>, version,
+# manifest_sha256; the manifest lists the files and their sha256), so tools/fetch_lock.sh fetches one
+# unchanged. tools/map_get.py resolves the names and writes the lock it fetches.
+# The pack repos are not cloned by default: their lock comes from the checkout when there is one, else
+# from a sparse clone of that one file under $PROJECTS_DIR/.map-locks.
+map_lock_for() {   # <repo> -> path of its content.lock.json on stdout
+    local r="$1" c u
+    [ -f "$PROJECTS_DIR/$r/content.lock.json" ] && { printf '%s' "$PROJECTS_DIR/$r/content.lock.json"; return 0; }
+    c="$PROJECTS_DIR/.map-locks/$r"
+    u="$(url_for "$r")"; [ -n "$u" ] || return 1
+    [ "$USE_HTTPS" = 1 ] && u="$(to_https "$u")"
+    if [ -d "$c/.git" ]; then git -C "$c" pull -q --ff-only >&2 2>&1 || echo "${YLW}map-get: could not refresh $r's lock; using the cached one${OFF}" >&2
+    else
+        mkdir -p "$PROJECTS_DIR/.map-locks" &&
+        git clone -q --depth 1 --filter=blob:none --no-checkout "$u" "$c" >&2 &&
+        git -C "$c" sparse-checkout set --no-cone /content.lock.json >&2 &&
+        git -C "$c" checkout -q >&2 || { rm -rf "$c"; return 1; }
+    fi
+    [ -f "$c/content.lock.json" ] && printf '%s' "$c/content.lock.json"
+}
+
+map_get() {   # <spec>...   (no spec: replay <game>/maps.dev.lock)
+    local game="${GS_MAP_GAME:-}" g dir r lk work line out rc=0 ex repoargs=() own
+    if [ -z "$game" ]; then
+        for g in "${ONLY[@]+"${ONLY[@]}"}"; do games | grep -qxF "$g" && { game="$g"; break; }; done
+        [ -n "$game" ] || game=game-fatal-contact
+    fi
+    dir="$PROJECTS_DIR/$game"
+    [ -d "$dir" ] || { echo "${RED}map-get: $game is not cloned under $PROJECTS_DIR (run ./bootstrap.sh $game first, or name the game with --games)${OFF}" >&2; return 2; }
+    command -v python3 >/dev/null || { echo "${RED}map-get: python3 is required${OFF}" >&2; return 2; }
+    if [ $# -gt 0 ]; then
+        for r in $LAZY_MAP_REPOS; do
+            lk="$(map_lock_for "$r")" || { echo "${RED}map-get: cannot get $r's content.lock.json (offline? clone it with --with-maps)${OFF}" >&2; return 2; }
+            own="$(repo_path "$(url_for "$r")")"; own="${own%%/*}"
+            repoargs+=(--repo "$r=$lk=$own")
+        done
+    fi
+    work="$(mktemp -d)" || return 2
+    out="$(python3 -I "$SELF_DIR/tools/map_get.py" --game "$dir" --out "$work" --version "${MAP_VERSION:-}" "${repoargs[@]+"${repoargs[@]}"}" "$@")" || { rm -rf "$work"; return 2; }
+    # An explicit version or a replay is a pin: a dev CDN's newer -dev build must not replace it.
+    if [ $# -eq 0 ] || [ -n "${MAP_VERSION:-}" ] || printf '%s\n' "$@" | grep -q '@'; then export GS_CDN_PIN="${GS_CDN_PIN:-1}"; fi
+    while IFS=$'\t' read -r line lk r; do
+        [ "$line" = LOCK ] || continue
+        say "map-get" "$(python3 -I -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["packs"]))' "$lk") map(s) from $r into $game/maps/dev"
+        bash "$SELF_DIR/tools/fetch_lock.sh" "$lk" --root "$dir" 2>&1 | tee "$work/fetch.log" | grep -v '^$' >&2
+        if [ "${PIPESTATUS[0]}" != 0 ]; then
+            rc=1
+            grep -q 'HTTP Error 404' "$work/fetch.log" && echo "${RED}map-get: a version or map above is not on the CDN (HTTP 404): check the @version, or use latest${OFF}" >&2
+        fi
+    done <<< "$out"
+    if [ "$rc" = 0 ]; then
+        cp -f "$work/maps.dev.lock.new" "$dir/maps.dev.lock"
+        ex="$(git -C "$dir" rev-parse --git-path info/exclude 2>/dev/null)" && [ -n "$ex" ] && {
+            case "$ex" in /*) ;; *) ex="$dir/$ex" ;; esac
+            mkdir -p "$(dirname "$ex")"
+            for g in /maps/dev /maps.dev.lock; do grep -qxF "$g" "$ex" 2>/dev/null || echo "$g" >> "$ex"; done; }
+        refresh_export_filters "$dir"
+        ok "map-get" "recorded in $dir/maps.dev.lock"
+    fi
+    rm -rf "$work"
+    return "$rc"
+}
+
 # --- Release export ---------------------------------------------------------
 
 # --export <game> builds a RELEASE executable of a game (no editor, no debugger) and
@@ -1478,7 +1546,7 @@ dedicated_server=false
 custom_features=""
 export_filter="all_resources"
 include_filter="*.json, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"
-exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"
+exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, maps/dev/*, export_presets*.cfg"
 export_path="$path"
 encryption_include_filters=""
 encryption_exclude_filters=""
@@ -1522,7 +1590,7 @@ hide_export_presets() {
 refresh_export_filters() {
     local cfg="$1/export_presets.cfg" line cr val miss p have item tmp changed=0 bad=0
     local re='^([[:space:]]*exclude_filter[[:space:]]*=[[:space:]]*")(.*)("[[:space:]]*)$'
-    [ -f "$cfg" ] && [ -e "$1/maps/imported" ] || return 0
+    [ -f "$cfg" ] && { [ -e "$1/maps/imported" ] || [ -e "$1/maps/dev" ]; } || return 0
     tmp="$cfg.flt.$$"; : > "$tmp"
     while IFS= read -r line || [ -n "$line" ]; do
         cr=""; case "$line" in *$'\r') cr=$'\r'; line="${line%$'\r'}" ;; esac
@@ -1530,7 +1598,7 @@ refresh_export_filters() {
             *exclude_filter*)
                 if [[ "$line" =~ $re ]]; then
                     val="${BASH_REMATCH[2]}"; miss=""
-                    for p in 'maps/imported/*' 'maps/imported_dm/*'; do
+                    for p in 'maps/imported/*' 'maps/imported_dm/*' $([ -e "$1/maps/dev" ] && echo 'maps/dev/*'); do
                         have=0
                         while IFS= read -r item; do
                             item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"
@@ -1671,7 +1739,7 @@ bundle_runtime_natives() {
 # written into the maps repo's working tree), and renamed back afterwards, whether the
 # export worked or not. GS_IMPORT_MAPS=1 leaves them visible (the import then covers the
 # maps); a game run from source never goes through here.
-MAP_FOLDERS=(maps/imported maps/imported_dm)
+MAP_FOLDERS=(maps/imported maps/imported_dm maps/dev)
 hide_map_folders() {
     local dir="$1" f d h
     [ "${GS_IMPORT_MAPS:-}" = 1 ] && return 0
@@ -1793,6 +1861,7 @@ games_raw=""; addons_raw=""; positional=""
 # The raw art stores are fetched once from the maps repo's content.lock.json (tools/fetch_lock.sh) unless GS_STORES_FROM
 # says otherwise (a folder, rsync source or .tar URL) or it is "none" (--no-stores); a finished .stores is never refetched.
 # (The old published tar, dev.dotgames.org/stores/zombie-zone-maps/zz-stores-cc0.tar, is gone: 404.)
+MAP_GET=0; MAP_SPECS=(); MAP_VERSION=""
 STORES_USER_SET="${GS_STORES_FROM+set}"
 GS_STORES_FROM="${GS_STORES_FROM-}"
 while [ $# -gt 0 ]; do
@@ -1811,6 +1880,11 @@ while [ $# -gt 0 ]; do
         --get-godot) GET_GODOT=1 ;;
         --import)  DO_IMPORT=1 ;;
         --with-maps) export GS_FETCH_MAPS=1 ;;
+        --map-get) MAP_GET=1
+                   while [ $# -ge 2 ]; do case "$2" in -*) break ;; *) MAP_SPECS+=("$2"); shift ;; esac; done ;;
+        --map-get=*) MAP_GET=1; MAP_SPECS+=("${1#--map-get=}") ;;
+        --map-version) [ $# -ge 2 ] || { echo "${RED}--map-version needs a version${OFF}" >&2; exit 2; }; MAP_VERSION="$2"; shift ;;
+        --map-version=*) MAP_VERSION="${1#--map-version=}" ;;
         --min)     MIN=1 ;;
         --zees-games-min) MIN=1; positional="$positional,zees-games" ;;
         --plan|--dry-run) PLAN=1 ;;
@@ -1860,6 +1934,7 @@ select_names --addons addon "$addons_raw"
 if [ ${#ONLY[@]} -gt 0 ]; then mapfile -t ONLY < <(printf '%s\n' "${ONLY[@]}" | awk '!s[$0]++'); fi
 
 mode="${1:-sync}"
+[ "$MAP_GET" = 1 ] && mode=--map-get
 # --get-godot and --import alone keep their own mode. With each other, --discard-generated or
 # a selection they carry on: download Godot, sync and link, then import (as bootstrap.ps1 does).
 if [ $# -eq 0 ]; then
@@ -2040,6 +2115,9 @@ case "$mode" in
     --play)
         [ $# -ge 2 ] || { list_games; exit 2; }
         play_game "${@:2}"
+        ;;
+    --map-get)
+        map_get "${MAP_SPECS[@]+"${MAP_SPECS[@]}"}"; exit $?
         ;;
     --export)
         [ $# -ge 2 ] || { list_games; exit 2; }

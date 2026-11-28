@@ -51,6 +51,7 @@ Name what you want and it brings what that needs, and nothing else.
 | `--no-deps` (`-NoDeps`) | Do not bring dependencies. |
 | `--min` (`-Min`) | Base repository and addons only, no content packs. |
 | `--with-maps` (`-WithMaps`, or `GS_FETCH_MAPS=1`) | Also clone and link the Fatal Contact map packs (`fc-dm-maps`, `fc-surf-dm-maps`, 1.2 GB). By default they are left out: the game fetches a map's pack from the CDN when you pick it. Needed for map editing and the offline map suites. |
+| `--map-get SPEC...` (`-MapGet`) | Fetch only the named maps into the game's `maps/dev/` (see below). `--map-version V` (`-MapVersion`) is an alternative to `@V`. |
 | `--plan` (`-Plan`) | Show what would be cloned and linked. |
 | `--import` (`-Import`) | Import every selected game headless (the editor can crash on its own first import). |
 | `--discard-generated` (`-DiscardGenerated`) | Restore editor-rewritten `.import` and `.uid` files so a blocked update can continue. |
@@ -74,7 +75,34 @@ You need no server and no downloads. Every game plays offline when no dedicated 
 
 To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed.
 
-While exporting, `maps/imported` and `maps/imported_dm` (present only after `--with-maps`) are renamed out of the way so Godot's import does not scan hundreds of maps; they are restored afterwards, even if the export fails. Set `GS_IMPORT_MAPS=1` to import and export them.
+While exporting, `maps/imported`, `maps/imported_dm` and `maps/dev` (present only after `--with-maps`) are renamed out of the way so Godot's import does not scan hundreds of maps; they are restored afterwards, even if the export fails. Set `GS_IMPORT_MAPS=1` to import and export them.
+
+### Fetching single maps
+
+`--with-maps` is 1.2 GB. To work on a few maps, fetch just those:
+
+```
+./bootstrap.sh --map-get fc-dm-maps/cp-orange-x3 fc-surf-dm-maps/surf-ice@1.0.1
+./bootstrap.sh --map-get owner/pack/map --map-version 1.0.2
+./bootstrap.sh --map-get          # replay maps.dev.lock exactly
+```
+
+| Spec | Meaning |
+|---|---|
+| `owner/pack/map`, `pack/map`, `owner/map`, `map` | One map. `_` matches `-` and the mode prefix (`cp-`, `dm-`, `gg-`, `ctf-`, `dod-`) may be left off when the name is unique. |
+| `owner/pack` or `pack` | The whole pack. |
+| `...@latest` (default) | The pack's current `content.lock.json` entry. |
+| `...@1.0.1` or `--map-version 1.0.1` | That version, pinned. A version the lock does not name has no pinned manifest hash (a note says so); every file is still hash-checked. A version applies to one map, not a whole pack. |
+
+Each map is its own entry in the pack's `content.lock.json` (id, version, manifest hash; the manifest lists every file with its sha256 and size), so no manifest change is needed and `tools/fetch_lock.sh` does the download. The lock comes from the pack's checkout when present, otherwise from a small sparse clone in `<projects>/.map-locks/`. An unknown pack, map or version stops with one `map-get:` error line and leaves `maps.dev.lock` untouched.
+
+- Maps land in the game's `maps/dev/<map>/`, separate from `maps/imported*`. The game defaults to `game-fatal-contact`; name another with `--games` or `GS_MAP_GAME`.
+- `maps.dev.lock` (in the game) records what was fetched, so reruns and `--map-get` with no arguments reproduce it. Later calls add to it.
+- `/maps/dev` and `/maps.dev.lock` are added to the game's `.git/info/exclude`; add them to its `.gitignore` too if you like.
+- `maps/dev/*` is added to the export `exclude_filter` of `export_presets.cfg`, and `--export` hides and restores the folder as it does `maps/imported` (`GS_IMPORT_MAPS=1` keeps it).
+- Non-production CDNs normally replace a pin with their "-dev.N" latest; `--map-get` sets `GS_CDN_PIN=1` for replays and pinned versions so they stay reproducible.
+
+PowerShell: `.\bootstrap.ps1 -MapGet fc-dm-maps/cp-orange-x3,surf-ice@1.0.1 -MapVersion ...`; the `--map-get a b` spelling also works. `orange_x3@latest` needs no quotes because the `@` is not leading; quote a spec if it contains spaces or a leading `@`, and separate several `-MapGet` values with commas. The PowerShell side is mirrored by hand and has not been run (no pwsh available); it calls the shared `tools/map_get.py`, so it needs Python 3 (`python3`, `python` or `py -3`).
 
 ### Maps you converted yourself
 
