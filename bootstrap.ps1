@@ -1653,7 +1653,7 @@ function Get-DefaultExportPreset ($proj, $preset, $idx) {
         'advanced_options=false', 'dedicated_server=false', 'custom_features=""',
         'export_filter="all_resources"',
         'include_filter="*.json, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"',
-        'exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, export_presets*.cfg"',
+        'exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"',
         "export_path=`"$path`"", 'encryption_include_filters=""', 'encryption_exclude_filters=""',
         'seed=0', 'encrypt_pck=false', 'encrypt_directory=false', 'script_export_mode=2', '',
         "[preset.$idx.options]", '', 'custom_template/debug=""', 'custom_template/release=""',
@@ -1679,8 +1679,32 @@ function Hide-ExportPresets ($dir) {
 # template. The file is the game's export_presets.example.cfg when there is none yet
 # (the editor rewrites export_presets.cfg, so games track only the example); a game with
 # neither, or whose file has no such preset, gets the default one (Get-DefaultExportPreset).
+# An export_presets.cfg made from the old preset text packs every downloaded map (30+
+# minutes, a 1.2 GB pck). An exclude_filter that is exactly one of the old texts is
+# rewritten to leave out the delivered map folders; any other one gets a hint.
+function Update-ExportFilters ($dir) {
+    $cfg = Join-Path $dir 'export_presets.cfg'
+    if (-not (Test-Path $cfg)) { return }
+    $pre = 'examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
+    $olds = @("$pre, export_presets*.cfg", "$pre, web/build/*, export_presets*.cfg")
+    $changed = $false
+    $lines = @(Get-Content -LiteralPath $cfg | ForEach-Object {
+        if ($_ -match '^exclude_filter="(.*)"$' -and $olds -contains $Matches[1]) {
+            $changed = $true
+            'exclude_filter="' + ($Matches[1] -replace ', export_presets\*\.cfg$', ', maps/imported/*, maps/imported_dm/*, export_presets*.cfg') + '"'
+        } else { $_ }
+    })
+    if ($changed) {
+        [IO.File]::WriteAllLines($cfg, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+        Say 'export' 'export_presets.cfg: exclude_filter now leaves out maps/imported and maps/imported_dm (maps are fetched when picked)'
+    } elseif ((Test-Path (Join-Path $dir 'maps/imported')) -and -not (@($lines) -match '^exclude_filter=.*maps/imported/\*')) {
+        Say 'export' 'export_presets.cfg bundles the downloaded maps (slow, ~1 GB pck): add "maps/imported/*, maps/imported_dm/*" to each preset''s exclude_filter'
+    }
+}
+
 function Set-ExportPreset ($dir, $preset, $template) {
     $cfg = Join-Path $dir 'export_presets.cfg'
+    Update-ExportFilters $dir
     $src = $cfg
     if (-not (Test-Path $src)) { $src = Join-Path $dir 'export_presets.example.cfg' }
     $lines = if (Test-Path $src) { @(Get-Content -LiteralPath $src) } else { @() }

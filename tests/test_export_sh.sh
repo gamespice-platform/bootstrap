@@ -70,6 +70,26 @@ printf '[preset.0]\nname="Linux x86_64"\n\n[preset.0.options]\nbinary_format/emb
 set_export_preset "$g" "Linux x86_64" "/t"
 check 'preset: a missing key is added' '[ "$(tail -n1 "$cfg")" = "custom_template/release=\"/t\"" ]'
 check 'preset: an unknown preset is refused' '! set_export_preset "$g" macOS /t 2>/dev/null'
+
+pre='examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
+mk() { printf '[preset.0]\nname="Linux x86_64"\nexclude_filter="%s"\n\n[preset.0.options]\ncustom_template/release=""\n' "$1" > "$cfg"; }
+mk "$pre, export_presets*.cfg"
+set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
+check 'filters: an old unmodified filter gains the map folders' 'grep -qxF "exclude_filter=\"$pre, maps/imported/*, maps/imported_dm/*, export_presets*.cfg\"" "$cfg" && grep -q "leaves out maps/imported" "$T/err"'
+mk "$pre, web/build/*, export_presets*.cfg"
+set_export_preset "$g" "Linux x86_64" /t 2>/dev/null
+check 'filters: the old default (web/build) is refreshed too' 'grep -qxF "exclude_filter=\"$pre, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg\"" "$cfg"'
+mk "docs/*, my/own/*, export_presets*.cfg"; cp "$cfg" "$T/hand.cfg"; mkdir -p "$g/maps/imported"
+set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
+check 'filters: a hand-edited filter is never rewritten' 'grep -qxF "exclude_filter=\"docs/*, my/own/*, export_presets*.cfg\"" "$cfg"'
+check 'filters: a hand-edited filter gets a one-line hint' '[ "$(grep -c "bundles the downloaded maps" "$T/err")" = 1 ]'
+rm -rf "$g/maps"
+mk "$pre, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"
+set_export_preset "$g" "Linux x86_64" /t 2>"$T/err"
+check 'filters: a current filter is left alone, no hint' '! grep -q "maps" "$T/err" && grep -c "maps/imported_dm" "$cfg" | grep -qx 1'
+d9="$T/dgame"; mkdir -p "$d9"; git -C "$d9" init -q
+set_export_preset "$d9" "Linux x86_64" /t >/dev/null 2>&1
+check 'filters: the default preset leaves out the map folders' 'grep -q "^exclude_filter=.*maps/imported/\*, maps/imported_dm/\*" "$d9/export_presets.cfg"'
 mkdir -p "$T/empty"
 check 'preset: no file and an unknown preset is refused' '! set_export_preset "$T/empty" macOS /t 2>/dev/null && [ ! -f "$T/empty/export_presets.cfg" ]'
 

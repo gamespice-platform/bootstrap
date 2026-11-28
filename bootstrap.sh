@@ -1444,7 +1444,9 @@ get_export_templates() {
 # bootstrap.ps1's Get-DefaultExportPreset. The pck sits beside the executable
 # (embed_pck=false; a large embedded pck starts slowly), every resource is exported, plus
 # the non-resource files games read with FileAccess (map json and bin, yml, cfg, packs),
-# and the test, tool and document folders are left out. Fails for a preset it does not know.
+# and the test, tool and document folders are left out, as are the delivered map folders
+# (maps/imported, maps/imported_dm: links into the maps repos, 1+ GB; maps are fetched
+# when picked, so a release build never bundles them). Fails for a preset it does not know.
 default_export_preset() {
     local proj="$1" preset="$2" idx="$3" platform path
     case "$preset" in
@@ -1463,7 +1465,7 @@ dedicated_server=false
 custom_features=""
 export_filter="all_resources"
 include_filter="*.json, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"
-exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, export_presets*.cfg"
+exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, export_presets*.cfg"
 export_path="$path"
 encryption_include_filters=""
 encryption_exclude_filters=""
@@ -1499,6 +1501,40 @@ hide_export_presets() {
     mkdir -p "$(dirname "$ex")" && echo 'export_presets.cfg' >> "$ex"
 }
 
+# An export_presets.cfg made earlier from the old preset text (exclude_filter without the
+# delivered map folders) packs every downloaded map: 30+ minutes and a 1.2 GB pck. An
+# exclude_filter that is exactly one of the old texts (so never hand-edited) is rewritten;
+# any other one gets a hint when the game links the map folders. Never touches other lines.
+refresh_export_filters() {
+    local cfg="$1/export_presets.cfg" base new line cur changed=0 tmp
+    local maps="maps/imported/*, maps/imported_dm/*"
+    local pre='examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*'
+    [ -f "$cfg" ] || return 0
+    tmp="$cfg.flt.$$"; : > "$tmp"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            'exclude_filter="'*)
+                cur="${line#exclude_filter=\"}"; cur="${cur%\"}"
+                for base in "$pre, export_presets*.cfg" "$pre, web/build/*, export_presets*.cfg"; do
+                    if [ "$cur" = "$base" ]; then
+                        new="${base%, export_presets*.cfg}, $maps, export_presets*.cfg"
+                        line="exclude_filter=\"$new\""; changed=1; break
+                    fi
+                done ;;
+        esac
+        printf '%s\n' "$line" >> "$tmp"
+    done < "$cfg"
+    if [ "$changed" = 1 ]; then
+        mv -f "$tmp" "$cfg"
+        echo "export_presets.cfg: exclude_filter now leaves out maps/imported and maps/imported_dm (maps are fetched when picked)" >&2
+    else
+        rm -f "$tmp"
+        if [ -e "$1/maps/imported" ] && ! grep -q '^exclude_filter=.*maps/imported/\*' "$cfg"; then
+            echo "${YLW}export_presets.cfg bundles the downloaded maps (slow, ~1 GB pck): add \"maps/imported/*, maps/imported_dm/*\" to each preset's exclude_filter${OFF}" >&2
+        fi
+    fi
+}
+
 # export_presets.cfg for <dir> with preset <name> using <template> as its release
 # template. The file is the game's export_presets.example.cfg when there is none yet
 # (the editor rewrites export_presets.cfg, so games track only the example); a game with
@@ -1506,6 +1542,7 @@ hide_export_presets() {
 set_export_preset() {
     local dir="$1" preset="$2" template="$3" cfg src idx tmp top gen what made=""
     cfg="$dir/export_presets.cfg"; src="$cfg"
+    refresh_export_filters "$dir"
     [ -f "$src" ] || src="$dir/export_presets.example.cfg"
     [ -f "$src" ] || src=""
     idx=""; top=-1
