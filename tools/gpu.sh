@@ -998,8 +998,9 @@ tool_job() {
 REALTIME_SUITES=${GPU_REALTIME_SUITES:-$(sed 's/#.*//' "${GPU_REALTIME_CONF:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/realtime_suites.conf}" 2>/dev/null | tr '\n' ' ')}; [[ -n ${REALTIME_SUITES// /} ]] || REALTIME_SUITES="headless_lossy headless_lossy_* headless_latency headless_feel"
 # A suite's import on the box (REMOTE_SUITE): seconds per try (0 = no limit) and tries before the job is given back (0 = until
 # complete). Digits only: they go into the box's script text. A non-number fails loudly here rather than on the box.
-GPU_IMPORT_TIMEOUT=${GPU_IMPORT_TIMEOUT:-1800} GPU_IMPORT_TRIES=${GPU_IMPORT_TRIES:-3}
-[[ $GPU_IMPORT_TIMEOUT =~ ^[0-9]+$ && $GPU_IMPORT_TRIES =~ ^[0-9]+$ ]] || { echo "gpu.sh: GPU_IMPORT_TIMEOUT/GPU_IMPORT_TRIES must be whole numbers (0 = unlimited)" >&2; exit 2; }
+GPU_IMPORT_TIMEOUT=${GPU_IMPORT_TIMEOUT:-1800} GPU_IMPORT_TRIES=${GPU_IMPORT_TRIES:-3} GPU_IMPORT_LOCK_WAIT=${GPU_IMPORT_LOCK_WAIT:-3600}
+[[ $GPU_IMPORT_TIMEOUT =~ ^[0-9]+$ && $GPU_IMPORT_TRIES =~ ^[0-9]+$ && $GPU_IMPORT_LOCK_WAIT =~ ^[0-9]+$ ]] ||
+	{ echo "gpu.sh: GPU_IMPORT_TIMEOUT/GPU_IMPORT_TRIES/GPU_IMPORT_LOCK_WAIT must be whole numbers (0 = unlimited)" >&2; exit 2; }
 # After offer_eligible (UW_KIND, UW_REST): exit 0 when the job runs a real-time suite.
 realtime_job() {
 	local names=() a s p seen=0
@@ -1302,15 +1303,38 @@ n=$(import_heal .godot/imported); [ "${n:-0}" = 0 ] || echo "gpu.sh: $n cut-shor
 # marked (.godot/.gpu-import-incomplete, so SEED_WS never copies it on) and the job is given back (75), never run broken.
 imark=.godot/.gpu-import-incomplete
 itimeout=${GPU_IMPORT_TIMEOUT:-1800} itries=${GPU_IMPORT_TRIES:-3} itry=0
+# 2026-11-28 (fc-headless-net-1, part 2): a shard sends every suite of one tree to the box at once, each in its own
+# workspace (<project>~N), and SEED_WS only helps when a complete copy already exists, so on a cold box all of them
+# imported the same ~10k assets from scratch side by side (15 FC imports, load 158 on PH), and none finished in 1800 s.
+# Now one import per project runs at a time (suite/import.<project>.lock, waited for up to GPU_IMPORT_LOCK_WAIT s,
+# default 3600, 0 = no limit; past that this one imports beside it). The workspace is marked incomplete while its import
+# runs, so neither SEED_WS nor this step takes outputs from it half-done. Once the lock is ours, outputs this workspace
+# lacks are hard-linked from a complete sibling workspace of the project (Godot replaces a file by rename, so a reimport
+# here never touches the sibling's copy) and the import below only redoes what differs.
+mkdir -p .godot/imported; : > "$imark"
+exec {il}>>"$HOME/gpu/suite/import.$project.lock"
+iwait=${GPU_IMPORT_LOCK_WAIT:-3600}
+if ! { if [ "$iwait" = 0 ]; then flock "$il"; else flock -w "$iwait" "$il"; fi; }; then
+	echo "gpu.sh: another import of $project on $(hostname) ran past ${iwait}s; importing beside it" >&2
+fi
+for sws in "$HOME/gpu/ws/$project" "$HOME/gpu/ws/$project"~*; do
+	sg=$sws/$project/.godot
+	[ "$sws" != "$ws" ] && [ -d "$sg/imported" ] && [ -f "$sg/global_script_class_cache.cfg" ] && [ ! -e "$sg/.gpu-import-incomplete" ] || continue
+	before=$(find .godot/imported -maxdepth 1 -type f | wc -l)
+	cp -aln "$sg/imported/." .godot/imported/ 2>/dev/null
+	n=$(import_heal .godot/imported)
+	echo "gpu.sh: linked $(( $(find .godot/imported -maxdepth 1 -type f | wc -l) - before )) import outputs into $wsid from ${sws##*/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
+	break
+done
 while :; do
 	itry=$((itry + 1))
-	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
+	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&-
 	irc=$?
 	# A stale class cache (a script gained a class_name or a member since the last run here) reads as
 	# "Could not resolve external class member"; one import over a cleared cache fixes it, so retry once.
 	if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 		rm -f .godot/global_script_class_cache.cfg .godot/uid_cache.bin
-		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&-
+		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&-
 		irc=$?
 	fi
 	grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog" && break
@@ -1324,6 +1348,7 @@ while :; do
 		exit 75
 	fi
 done
+exec {il}>&-
 # A parse error only shows as a suite hung until its timeout; stop here and say it.
 if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 	echo "gpu.sh: import of $project failed on the box:"
@@ -1582,7 +1607,7 @@ offer_on() {
 	who="$(whoami)@$(hostname -s) since $(date +%H:%M:%S): $project: $*"
 	local need_gb; need_gb=$(learned_need_gb "$*")
 	trap '' PIPE  # a box that vanishes mid-handshake is a 75, not a SIGPIPE death
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
