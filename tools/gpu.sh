@@ -1314,8 +1314,11 @@ itimeout=${GPU_IMPORT_TIMEOUT:-1800} itries=${GPU_IMPORT_TRIES:-3} itry=0
 mkdir -p .godot/imported; : > "$imark"
 exec {il}>>"$HOME/gpu/suite/import.$project.lock"
 iwait=${GPU_IMPORT_LOCK_WAIT:-3600}
+# 2026-11-29: past the wait this used to import beside the running one; on a loaded PH every waiter did, which made the
+# running import slower still (13 holdscale + 13 land-1128 side-by-side FC imports, loop0 at 100% util). Give the job back.
 if ! { if [ "$iwait" = 0 ]; then flock "$il"; else flock -w "$iwait" "$il"; fi; }; then
-	echo "gpu.sh: another import of $project on $(hostname) ran past ${iwait}s; importing beside it" >&2
+	echo "gpu.sh: BUSY another import of $project on $(hostname) is still running after ${iwait}s; job given back" >&2
+	exit 75
 fi
 # 2026-11-29: the lock above is keyed by the directory name, and every worktree has its own (land-1128-game-fatal-contact,
 # fc-slowlead, fc-game-holdscale ...), so 19 cold FC imports still ran at once (load 158, nothing finished). A host-wide
@@ -1331,7 +1334,7 @@ if [ "$islots" != 0 ]; then
 			flock -n "$isl" && break 2
 			exec {isl}>&-; isl=
 		done
-		[ "${GPU_IMPORT_LOCK_WAIT:-3600}" != 0 ] && [ "$(date +%s)" -ge "$iend" ] && { echo "gpu.sh: no import slot on $(hostname) after ${GPU_IMPORT_LOCK_WAIT:-3600}s; importing anyway" >&2; break; }
+		[ "${GPU_IMPORT_LOCK_WAIT:-3600}" != 0 ] && [ "$(date +%s)" -ge "$iend" ] && { echo "gpu.sh: BUSY no import slot on $(hostname) after ${GPU_IMPORT_LOCK_WAIT:-3600}s; job given back" >&2; exit 75; }
 		sleep 5
 	done
 fi
