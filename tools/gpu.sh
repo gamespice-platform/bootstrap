@@ -2508,18 +2508,37 @@ case "${1:-}" in
 			esac
 		done
 		[[ $# -gt 0 ]] || die "cdp-run [--port N] [--serve PORT] -- <command...>"
-		cdl=$(( $(date +%s) + ${GPU_CDP_WAIT:-300} )) cbox=
+		# A box is idle only when no suite holds its lock, and suites are offered all day, so polling alone
+		# starves (release smoke 9f0cccc waited 1800 s on two full boxes, 2026-11-29). After the first
+		# miss it holds ~/gpu/.gate on the least busy box, as an exclusive job does, so offer refuses new
+		# suites there and the running ones drain; it drops the gate just before cdp takes it itself.
+		# The holder's stdin is a sleep bounded by the wait, so nothing outlives this command.
+		cdl=$(( $(date +%s) + ${GPU_CDP_WAIT:-300} )) cbox= gbox= gpid=
+		cdp_ungate() { if [[ -n $gpid ]]; then kill "$gpid" 2>/dev/null || true; wait "$gpid" 2>/dev/null || true; gpid=; fi; }
+		trap cdp_ungate EXIT INT TERM
 		while :; do
+			best= bscore=
 			for b in ${GPU_BOX:-${GPU_EXCL_BOXES:-staging02 staging}}; do
 				set_box "$b"
-				read -r score _ < <(box_excl_score) || true
-				if [[ ${score:-x} == 0 ]]; then cbox=$b; break; fi
 				score=
+				read -r score _ < <(box_excl_score) || true
+				[[ -n $score ]] || continue
+				# The gate this command holds adds 100 to that box's score.
+				[[ -n $gpid && $b == "$gbox" ]] && score=$((score - 100))
+				if [[ $score == 0 ]]; then cbox=$b; break; fi
+				if [[ -z $bscore ]] || (( score < bscore )); then best=$b bscore=$score; fi
 			done
 			[[ -z $cbox ]] || break
 			[[ $(date +%s) -lt $cdl ]] || { echo "gpu.sh cdp-run: no box is idle (suites or a GPU job are running); not run" >&2; exit 75; }
+			if [[ -z $gpid && -n $best ]] && (( bscore < 100 )); then
+				set_box "$best"
+				"${SSH[@]}" "cd ~/gpu 2>/dev/null && exec flock -o .gate cat >/dev/null" < <(exec sleep $(( cdl - $(date +%s) + 30 ))) &
+				gpid=$! gbox=$best
+				echo "gpu.sh cdp-run: holding the gate on $BOX_DESC so its $bscore suite(s) drain" >&2
+			fi
 			sleep 10
 		done
+		cdp_ungate; trap - EXIT INT TERM; sleep 2
 		GPU_BOX=$cbox GPU_CDP_SERVE=$cserve "${BASH_SOURCE[0]}" cdp "$cport" >&2 &
 		cpid=$!
 		trap 'kill "$cpid" 2>/dev/null || true; wait "$cpid" 2>/dev/null || true' EXIT INT TERM
