@@ -1317,6 +1317,24 @@ iwait=${GPU_IMPORT_LOCK_WAIT:-3600}
 if ! { if [ "$iwait" = 0 ]; then flock "$il"; else flock -w "$iwait" "$il"; fi; }; then
 	echo "gpu.sh: another import of $project on $(hostname) ran past ${iwait}s; importing beside it" >&2
 fi
+# 2026-11-29: the lock above is keyed by the directory name, and every worktree has its own (land-1128-game-fatal-contact,
+# fc-slowlead, fc-game-holdscale ...), so 19 cold FC imports still ran at once (load 158, nothing finished). A host-wide
+# slot count caps them: GPU_IMPORT_SLOTS imports at a time across all projects (default 4, 0 = no cap), each slot a
+# suite/importslot.<n>.lock, waited for up to GPU_IMPORT_LOCK_WAIT s like the lock above. The slot fd is held until the
+# import ends (godot inherits it, which only extends the hold to its own lifetime).
+islots=${GPU_IMPORT_SLOTS:-4}; isl=
+if [ "$islots" != 0 ]; then
+	iend=$(( $(date +%s) + ${GPU_IMPORT_LOCK_WAIT:-3600} ))
+	while [ -z "$isl" ]; do
+		for k in $(seq 1 "$islots"); do
+			exec {isl}>>"$HOME/gpu/suite/importslot.$k.lock"
+			flock -n "$isl" && break 2
+			exec {isl}>&-; isl=
+		done
+		[ "${GPU_IMPORT_LOCK_WAIT:-3600}" != 0 ] && [ "$(date +%s)" -ge "$iend" ] && { echo "gpu.sh: no import slot on $(hostname) after ${GPU_IMPORT_LOCK_WAIT:-3600}s; importing anyway" >&2; break; }
+		sleep 5
+	done
+fi
 for sws in "$HOME/gpu/ws/$project" "$HOME/gpu/ws/$project"~*; do
 	sg=$sws/$project/.godot
 	[ "$sws" != "$ws" ] && [ -d "$sg/imported" ] && [ -f "$sg/global_script_class_cache.cfg" ] && [ ! -e "$sg/.gpu-import-incomplete" ] || continue
@@ -1348,7 +1366,7 @@ while :; do
 		exit 75
 	fi
 done
-exec {il}>&-
+exec {il}>&-; [ -z "$isl" ] || exec {isl}>&-
 # A parse error only shows as a suite hung until its timeout; stop here and say it.
 if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 	echo "gpu.sh: import of $project failed on the box:"
