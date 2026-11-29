@@ -1141,6 +1141,19 @@ read -r -d '' REMOTE_SUITE <<'EOF' || true
 set -u
 project=$1 slots=$2 min_gb=$3 max_gb=$4 who=$5 guard=$6 limit=$7 kind=$8 reserve=$9 variants=${10} rt=${11} rt_max=${12} rt_busy=${13}; shift 13
 cd ~/gpu || exit 3
+# 2026-11-29: a dropped ssh does not stop this side; when the local hv/shard was killed (an agent abandoning a gate, a
+# rerun on other boxes) its PH imports and suites ran on for hours with no owner (6 fc-server-tick-9 imports, 3 old
+# fc-kill-race and 2 fc-charge-reload jobs at load 91). Watch our parent: once sshd-session is gone (we were reparented),
+# end this job's whole process group. stdio goes to /dev/null so the watcher never holds the ssh channel open.
+( top=$$; grp=$(ps -o pgid= -p $$ | tr -d ' ')
+  while sleep 15; do
+	kill -0 "$top" 2>/dev/null || exit 0
+	par=$(ps -o ppid= -p "$top" | tr -d ' ')
+	case "$(ps -o comm= -p "${par:-1}" 2>/dev/null)" in sshd*) continue ;; esac
+	logger -t gpu.sh "orphaned job $top ($project) lost its ssh; ending group $grp" 2>/dev/null
+	[ "$grp" = "$top" ] && kill -TERM -- "-$grp" 2>/dev/null || pkill -TERM -P "$top"
+	exit 0
+  done ) </dev/null >/dev/null 2>&1 &
 # A person at the machine gets it to themselves (person_here, from GUARD_FN).
 [ "$guard" = 1 ] && person_here && exit 0
 mkdir -p suite/.shim ws
