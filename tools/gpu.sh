@@ -1619,6 +1619,10 @@ offer_boxes() {
 			for g in ${GPU_SHOT_BOXES:-staging staging02}; do [[ $b == "$g" ]] && continue 2; done
 			keep+=("$b")
 		done
+		# With no CPU box left (ph excluded) the holdback would empty the list and stall every suite while GPU boxes sit
+		# idle (37 jobs waited 70+ min on an 8/8-free staging02, 2026-12-01): then hold back only the last box in the
+		# order (the weakest, where captures queue) and let suites use the others.
+		if [[ ${#keep[@]} == 0 && ${#order[@]} -gt 1 ]]; then keep=("${order[@]:0:${#order[@]}-1}"); fi
 		order=("${keep[@]}")
 	fi
 	[[ ${#order[@]} == 0 ]] || printf '%s\n' "${order[@]}"
