@@ -1629,7 +1629,14 @@ shot_waiting() {
 	for f in "$SHOT_WAIT_DIR"/gpu-shot-wait.*; do
 		[[ -e $f ]] || continue
 		p=${f##*.}
-		if [[ -d /proc/$p ]]; then return 0; fi
+		if [[ -d /proc/$p ]]; then
+			# Only a waiter that has waited GPU_SHOT_GATE_AFTER_S (default 120; 0 = gate at once) holds suites off the GPU
+			# boxes: a capture that is served within seconds must not leave idle boxes empty (queue stall, 2026-12-01).
+			read -r t _ <"$f" 2>/dev/null || t=0
+			[[ $t =~ ^[0-9]+$ ]] || t=0
+			(( $(date +%s) - t >= ${GPU_SHOT_GATE_AFTER_S:-120} )) && return 0
+			continue
+		fi
 		rm -f "$f" 2>/dev/null
 	done
 	return 1
