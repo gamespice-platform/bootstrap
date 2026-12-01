@@ -618,11 +618,14 @@ excl() {
 	[[ -z ${GPU_BOX:-} && ${#boxes[@]} -gt 1 ]] || tries=0
 	while :; do
 		pick_box
-		if (( tries > 0 )); then GATE_WAIT=${GPU_GATE_WAIT:-300}; else GATE_WAIT=0; fi
+		# Out of yields (or pinned to one box) the gate is still released every GPU_GATE_WAIT_LONG s (default 900; 0 = hold
+		# it as long as it takes): one exclusive job waiting behind two hung suites held PH's 44 slots idle for an hour
+		# (2026-12-01). A released gate is retaken after the backoff; the yield count does not go down for these.
+		if (( tries > 0 )); then GATE_WAIT=${GPU_GATE_WAIT:-300}; else GATE_WAIT=${GPU_GATE_WAIT_LONG:-900}; fi
 		rc=0; "$@" || rc=$?
 		GATE_WAIT=0
-		(( rc == 197 && tries > 0 )) || return "$rc"
-		tries=$((tries - 1))
+		(( rc == 197 )) || return "$rc"
+		(( tries > 0 )) && tries=$((tries - 1))
 		echo "gpu.sh: $BOX_DESC stayed busy for ${GPU_GATE_WAIT:-300} s; letting its suites in and trying again in ${GPU_GATE_BACKOFF:-60} s" >&2
 		sleep "${GPU_GATE_BACKOFF:-60}"
 	done
