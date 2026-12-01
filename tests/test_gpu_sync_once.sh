@@ -12,7 +12,7 @@ fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
-fns=$(sed -n '/^tree_hash() {/,/^}/p;/^own_hash() {/,/^}/p;/^read -r -d .. WS_FROM_SRC/,/^EOF$/p;/^box_lock() {/,/^}/p;/^box_unlock() {/,/^}/p;/^sync_tree() {/,/^}/p;/^sync_ws() {/p;/^sync_dir_once() {/,/^}/p;/^sync_loopsafe() {/,/^}/p;/^loop_links() {/,/^}/p;/^unresolved_links() {/,/^}/p;/^unresolved_except_loops() {/,/^}/p' "$src")
+fns=$(sed -n '/^tree_hash() {/,/^}/p;/^own_hash() {/,/^}/p;/^read -r -d .. WS_FROM_SRC/,/^EOF$/p;/^box_lock() {/,/^}/p;/^box_unlock() {/,/^}/p;/^sync_tree() {/,/^}/p;/^sync_tree_once() {/,/^}/p;/^sync_repo_id() {/,/^}/p;/^sync_ws() {/p;/^sync_dir_once() {/,/^}/p;/^sync_loopsafe() {/,/^}/p;/^loop_links() {/,/^}/p;/^unresolved_links() {/,/^}/p;/^unresolved_except_loops() {/,/^}/p' "$src")
 [[ $fns == *"tree_hash() {"* && $fns == *"own_hash() {"* && $fns == *WS_FROM_SRC* && $fns == *"sync_ws() {"* && $fns == *"box_lock() {"* && $fns == *"sync_tree() {"* ]] || { echo "FAIL could not cut the sync code out of $src"; exit 1; }
 
 box=$root/box

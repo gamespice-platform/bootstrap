@@ -53,6 +53,12 @@ touched() { # touched <dir> <minutes>: anything inside changed within that many 
 oldest_first() { # oldest_first <dirs...>: sorted by own mtime, oldest first
 	local d; for d in "$@"; do [ -d "$d" ] && printf '%s\t%s\n' "$(stat -c %Y "$d")" "${d%/}"; done | sort -n | cut -f2-
 }
+rm_ws() { # rm_ws <wsid> <dir>: the stamp goes first and the lock is held, so a sync reading ws/<src>/.tree-hash never sees
+	# a stamped copy that is half deleted (2026-12-01: a box copy missing game/fc_player_render_state.gd, "Could not resolve class")
+	local f rc; exec {f}>>"suite/$1.lock" || return 1
+	if flock -n "$f"; then rm -f "$2/.tree-hash"; rm -rf "$2"; rc=$?; else rc=1; fi
+	exec {f}>&-; return $rc
+}
 size() { du -sh "$1" 2>/dev/null | cut -f1; }
 
 prune_ws() { # prune_ws <min idle minutes> <stop once disk % used is below this (0 = never stop)>
@@ -65,7 +71,7 @@ prune_ws() { # prune_ws <min idle minutes> <stop once disk % used is below this 
 		idle "$p" || { say "keep ws/$p (job holds its lock)"; continue; }
 		referenced "$PWD/$d" && { say "keep ws/$p (a running process references it)"; continue; }
 		age=$(( ($(date +%s) - $(stat -c %Y "$d")) / 60 )); sz=$(size "$d")
-		rm -rf "$d" && say "rm ws/$p ($sz, idle ${age} min, $(used)% used before)"
+		rm_ws "$p" "$d" && say "rm ws/$p ($sz, idle ${age} min, $(used)% used before)"
 	done < <(oldest_first ws/*/)
 }
 ws_base() { local b=${1%/}; b=${b##*/}; b=${b%~src}; echo "${b%%~[0-9]*}"; } # ws/foo~3/ -> foo
@@ -83,7 +89,7 @@ prune_dups() { # prune_dups <stop once disk % used is below this (0 = never stop
 		idle "$p" || { say "keep ws/$p (older copy of $b, but a job holds its lock)"; continue; }
 		referenced "$PWD/$d" && { say "keep ws/$p (older copy of $b, but a running process references it)"; continue; }
 		age=$(( ($(date +%s) - $(stat -c %Y "$d")) / 60 )); sz=$(size "$d")
-		rm -rf "$d" && say "rm ws/$p ($sz, older copy of $b, newest is ws/${top[$b]}, idle ${age} min, $(used)% used before)"
+		rm_ws "$p" "$d" && say "rm ws/$p ($sz, older copy of $b, newest is ws/${top[$b]}, idle ${age} min, $(used)% used before)"
 	done < <(oldest_first ws/*/ | tac)
 }
 prune_staged() { # prune_staged <min idle minutes> <stop below % (0 = never)>: godot/<wt> and py/root/home/*/wt/<wt>,

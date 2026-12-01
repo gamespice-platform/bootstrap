@@ -397,13 +397,29 @@ box_unlock() {
 	kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; return 0
 }
 
+# sync_repo_id <dir>: the repository a worktree belongs to (its git common dir's parent name), "" when unknown.
+sync_repo_id() {
+	local c; c=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+	c=$(dirname "$c"); printf '%s' "${c##*/}" | tr -c 'A-Za-z0-9._-' '_'
+}
 # sync_tree <dir> <name> <dest, relative to ~/gpu on the box> [the job's extra rsync filter args, --exclude /<path> pairs]:
 # <dir> into ~/gpu/<dest> on $BOX, uploading only when the box's ws/<name>~src copy is not at this tree. Returns non-zero,
 # with a line on stderr, on any failure. sync_ws (a suite workspace), sync_project (godot/<name>) and shot_on (shot/<name>)
 # all go through it, laptop included.
 sync_tree() {
+	local rc=0
+	sync_tree_once "$@" || rc=$?
+	# rc 4/5 from the copy on the box: the ~src copy was locked for 600 s, or lost its stamp between the upload and the copy
+	# (the janitor removing it, 2026-12-01). The stamp is gone then, so a second pass uploads the delta again.
+	if (( rc == 4 || rc == 5 )); then
+		echo "gpu.sh: ws/$2~src on $BOX changed under the copy (rc $rc); uploading and copying once more" >&2
+		rc=0; sync_tree_once "$@" || rc=$?
+	fi
+	return $rc
+}
+sync_tree_once() {
 	local dir=$1 name=$2 dest=$3; shift 3
-	local ex=("$@") paths=() i src="$name~src" h h2 o o2 st= try fd q rc t0=$SECONDS
+	local ex=("$@") paths=() i src="$name~src" h h2 o o2 st= try fd q rc t0=$SECONDS repo= donor= ld=()
 	local filt=(--exclude '.godot/' --exclude '.git/' --exclude 'screenshots/' "${ex[@]}")
 	if [[ ${GPU_SYNC_ONCE:-1} == 0 ]]; then
 		"${SSHQ[@]}" "mkdir -p gpu/$dest" </dev/null || return 1
@@ -426,12 +442,25 @@ sync_tree() {
 	st=$("${SSHQ[@]}" "cat gpu/ws/$src/.tree-hash 2>/dev/null" </dev/null) || st=
 	if [[ $st == "$h" ]]; then
 		echo "gpu.sh: $name (tree ${h:0:12}) is already on $BOX; no upload" >&2
+		repo=$(sync_repo_id "$dir")
+		[[ -z $repo ]] || "${SSHQ[@]}" "printf '%s\n' $repo > gpu/ws/$src/.repo; touch gpu/ws/$src" </dev/null || true
 	else
 		st=
+		repo=$(sync_repo_id "$dir")
 		for try in 1 2 3; do
-			"${SSHQ[@]}" "mkdir -p gpu/ws/$src/$name && rm -f gpu/ws/$src/.tree-hash" </dev/null || break
+			# The janitor leaves a copy touched in the last 10 minutes alone, so touch it now (the hash and the queue before
+			# this can take longer). A copy of the same repo already on the box (another worktree of it, same game, same
+			# shared addons) is the --link-dest: files it has identical are hardlinked, not sent, so a new worktree name
+			# uploads its delta, not 3 GB (2026-12-01: 536 s for a worktree of a repo the box already had).
+			donor=$("${SSHQ[@]}" "mkdir -p gpu/ws/$src/$name && rm -f gpu/ws/$src/.tree-hash && touch gpu/ws/$src gpu/ws/$src/$name
+				[ -z '$repo' ] || printf '%s\n' '$repo' > gpu/ws/$src/.repo
+				[ -z '$repo' ] || for d in \$(ls -dt gpu/ws/*~src 2>/dev/null); do
+					[ \"\$d\" != gpu/ws/$src ] && [ \"\$(cat \$d/.repo 2>/dev/null)\" = '$repo' ] && [ -f \$d/.tree-hash ] || continue
+					for x in \$d/*/; do [ -d \"\$x\" ] && { echo \"\$PWD/\${x%/}\"; break; }; done; break
+				done" </dev/null) || break
+			ld=(); [[ -z $donor ]] || { ld=(--link-dest="$donor/"); echo "gpu.sh: $name on $BOX starts from ${donor##*/gpu/ws/} (same repo); sending the delta" >&2; }
 			o=$(own_hash "$dir" "${paths[@]}") || break
-			rsync -az --delete --copy-links "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/ws/$src/$name/" || break
+			rsync -az --delete --copy-links "${ld[@]}" "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/ws/$src/$name/" || break
 			h2=$(tree_hash "$dir" "${paths[@]}") || break
 			o2=$(own_hash "$dir" "${paths[@]}") || break
 			# Only linked (shared) trees or import outputs changed: keep this copy and stamp it with the hash taken before
