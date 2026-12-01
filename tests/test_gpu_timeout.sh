@@ -15,7 +15,7 @@ check() {
 	local name=$1 max=$2 wantrc=$3 pat=$4; shift 4
 	local t0=$SECONDS out rc
 	out=$(cd "$tmp/root/game-x" && PATH="$tmp/bin:$PATH" GODOT_ROOT=$tmp/root WT_ROOT=$tmp/wt HEAVY_DIR=$tmp/heavy GPU_KEY=$tmp/nokey \
-		GPU_PROBE_TIMEOUT=3 GPU_HANDSHAKE_TIMEOUT=3 GPU_SUITE_BOXES=staging02 \
+		GPU_SHOT_WAIT_DIR=$tmp/shotwait GPU_REAP_EVERY_S=0 GPU_PROBE_TIMEOUT=3 GPU_HANDSHAKE_TIMEOUT=3 GPU_SUITE_BOXES=staging02 \
 		timeout 60 "$@" 2>&1); rc=$?
 	local took=$(( SECONDS - t0 ))
 	if (( took <= max )) && [[ $rc == "$wantrc" ]] && grep -Eq -- "$pat" <<<"$out"; then echo "ok   $name (${took}s)"

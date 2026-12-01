@@ -223,6 +223,20 @@ These are for people working on the family itself.
 | `fetch_all.sh`, `make_fetch_scripts.sh` | See "Fetching content". |
 | `gpu.sh`, `heavy`, `realtime_suites.conf` | Run heavy jobs on the shared GPU and build boxes. The comments in each file explain the options. |
 
+## The GPU queue
+
+`gpu.sh offer ...` processes are heavy's offload hook: each queued job shows as two or three of them, and most run a suite on ph's CPUs. They are not GPU tickets, so count jobs with `./gpu.sh queue` (or `tools/gpu_queue.sh`), not `ps | grep gpu.sh`.
+
+| Command | Does |
+|---|---|
+| `./gpu.sh queue` (also the first lines of `./gpu.sh status`) | heavy jobs running or waiting, oldest wait, captures waiting for a GPU box, duplicate and orphaned jobs |
+| `./gpu.sh queue reap [-n]` | SIGTERM orphaned duplicates (an identical job exists and no agent is above it); `-n` only lists. `offer` does this itself every `GPU_REAP_EVERY_S` (300, 0 = never); `GPU_ORPHAN_REAP_S=N` also reaps any orphan older than N s |
+| `./gpu.sh queue check` | `FLAG gpu-queue:` lines and exit 1 when a job or capture has waited over `GPU_WAIT_ALERT_S` (900, 0 = off) or orphaned duplicates exist; notes the nightly item `gpu-queue-starvation` at most every `GPU_QUEUE_NOTE_EVERY_S` (1800) |
+
+Captures (`gpu.sh shot`) come first: while one waits for a GPU box, `offer` keeps suites on the CPU boxes (ph). `GPU_SHOT_PRIORITY=0` turns that off.
+
+Run GPU captures and `gpu.sh` as gamedev (`sudo -u gamedev ...`): the `christian` user has no `~/.ssh/gpu-laptop` key, so a capture started as christian never reaches a box, and only gamedev can see every agent's jobs.
+
 ## Used by
 
 ### Zee's Games

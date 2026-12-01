@@ -73,6 +73,10 @@
 #                                            heavy's offload hook: run a waiting suite or plain headless run on a box's
 #                                            CPU (the one with most free slots), or exit 75. Sibling repositories the
 #                                            project reads by ../name are staged once into ~/gpu/sib (see stage_sibling)
+#   ./gpu.sh queue [summary|reap [-n]|check]  how deep the heavy queue is, how long jobs and captures have waited, duplicate and
+#                                            orphaned jobs (tools/gpu_queue.sh); `status` prints the summary first. While a capture waits for
+#                                            a GPU box, `offer` keeps suites on the CPU boxes (GPU_SHOT_PRIORITY=0 turns that off).
+#                                            Run as gamedev: christian has no ~/.ssh/gpu-laptop, and only gamedev sees every agent's jobs.
 #   ./gpu.sh capacity                        free suite slots, free GB and the running jobs on each box (heavy --status)
 #   ./gpu.sh route <command...>              heavy's hook before it queues anything: shots go to a GPU first; suites too
 #                                            when HEAVY_PREFER_OFFLOAD=1 or /var/tmp/heavy/prefer-offload is fresh (the
@@ -1603,7 +1607,32 @@ offer_boxes() {
 			return 75
 		fi
 	fi
+	# A capture (gpu.sh shot) is waiting for a GPU box: suites keep to the CPU boxes (ph) until it has run, so overflow
+	# suites stop filling the slots and the shared lock the captures need (starvation, 2026-11-30). GPU_SHOT_PRIORITY=0
+	# turns this off. A suite with no CPU box left simply waits for heavy's own queue.
+	if [[ ${GPU_SHOT_PRIORITY:-1} != 0 && ${#order[@]} -gt 0 ]] && declare -F shot_waiting >/dev/null && shot_waiting; then
+		local keep=() g
+		for b in "${order[@]}"; do
+			for g in ${GPU_SHOT_BOXES:-staging staging02}; do [[ $b == "$g" ]] && continue 2; done
+			keep+=("$b")
+		done
+		order=("${keep[@]}")
+	fi
 	[[ ${#order[@]} == 0 ]] || printf '%s\n' "${order[@]}"
+}
+
+# Capture waiters leave a marker "<epoch> <project>" in GPU_SHOT_WAIT_DIR, named after the shot's pid; it counts only
+# while that pid lives, so a killed shot never blocks suites.
+SHOT_WAIT_DIR=${GPU_SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}
+shot_waiting() {
+	local f p
+	for f in "$SHOT_WAIT_DIR"/gpu-shot-wait.*; do
+		[[ -e $f ]] || continue
+		p=${f##*.}
+		if [[ -d /proc/$p ]]; then return 0; fi
+		rm -f "$f" 2>/dev/null
+	done
+	return 1
 }
 
 # Infrastructure kills (2026-11-15): the laptop's memory cap OOM-killed suites (rc 143/137 and no suite output), and agents
@@ -1996,7 +2025,10 @@ shot_cmd() {
 	for v in ${!SHOT_@}; do [[ $v == SHOT_STAGE || $v == SHOT_PULL ]] || envs+=("$v=${!v}"); done
 	[[ ${#envs[@]} == 0 ]] || set -- env "${envs[@]}" "$@"
 	if [[ "${GPU_OFFLOAD:-1}" != 0 ]]; then
-		mkdir -p "${HEAVY_DIR:-/var/tmp/heavy}"
+		mkdir -p "${HEAVY_DIR:-/var/tmp/heavy}" "$SHOT_WAIT_DIR"
+		chmod 1777 "$SHOT_WAIT_DIR" 2>/dev/null || true
+		printf '%s %s\n' "$(date +%s)" "$project" >"$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null || true
+		trap 'rm -f "$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null' EXIT
 		deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
 		while :; do
 			local answered=0 mine=0
@@ -2022,6 +2054,7 @@ shot_cmd() {
 			[[ ( $answered == 1 || $mine == 1 ) && $(date +%s) -lt $deadline ]] || break
 			sleep $(( mine == 1 ? 5 : 10 ))
 		done
+		rm -f "$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null
 		warn=${warn:-no GPU box took the frame (down, busy or in use)}
 	fi
 	if [[ $route == 1 ]]; then
@@ -2326,7 +2359,11 @@ py_cmd() {
 }
 
 case "${1:-}" in
+	queue)
+		# Depth and wait of heavy jobs and captures, duplicates and orphans (tools/gpu_queue.sh summary|reap|check).
+		exec bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gpu_queue.sh" "${2:-summary}" "${@:3}" ;;
 	status)
+		bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gpu_queue.sh" summary 2>/dev/null || true
 		for b in ${GPU_BOX:-staging staging02}; do
 		set_box "$b"
 		echo "== $BOX_DESC"
@@ -2618,6 +2655,13 @@ case "${1:-}" in
 		# Called by heavy while a build-lane job waits. 75 (EX_TEMPFAIL) is "not taken":
 		# heavy keeps waiting here and offers again later. Any other code is the suite's.
 		shift
+		# Dead agents leave duplicate jobs behind; reap them at most every GPU_REAP_EVERY_S (default 300; 0 = never).
+		if (( ${GPU_REAP_EVERY_S:-300} > 0 )); then
+			rs=${HEAVY_DIR:-/var/tmp/heavy}/gpu-reap.stamp
+			if [[ ! -e $rs ]] || (( $(date +%s) - $(stat -c %Y "$rs" 2>/dev/null || echo 0) >= ${GPU_REAP_EVERY_S:-300} )); then
+				touch "$rs" 2>/dev/null && bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gpu_queue.sh" reap >/dev/null 2>&1 || true
+			fi
+		fi
 		offer_eligible "$@" || { [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] && echo "gpu.sh: not a suite these boxes can run" >&2; exit 75; }
 		# The build VM (ph, 12 slots) first, then the desktop (staging02), then the laptop, dev02 last.
 		# A real-time suite (REALTIME_SUITES above) skips ph and the laptop: staging02, then dev02.
