@@ -201,6 +201,11 @@ RSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 
 # Upload cap (owner 2026-11-09, uplink ~600 Mbit/s): at most GPU_RSYNC_SLOTS rsyncs at once across ALL jobs
 # on this host (flock slots), each limited to GPU_RSYNC_BWLIMIT KiB/s. Defaults 2 x 18000 KiB/s = ~290 Mbit/s
 # total, so about half the link stays free. Tune with env vars; GPU_RSYNC_SLOTS=0 disables the slot queue.
+# Waits that heavy's wall-clock cap must not count (2026-12-01): when heavy started this job it set HEAVY_WAIT_FILE, and each
+# wait on someone else's work (the rsync slot queue, a sync lock, a box's exclusive/shared lock) appends "B <epoch>" when it
+# starts and "E <epoch>" when it ends. heavy subtracts the sum from the job's elapsed time. No file, no-op.
+wait_note() { [[ -n ${HEAVY_WAIT_FILE:-} ]] && printf '%s %s\n' "$1" "$(date +%s)" >> "$HEAVY_WAIT_FILE" 2>/dev/null; return 0; }
+
 # Fair queue (2026-11-11): every caller drops a ticket file (name = EPOCHREALTIME in microseconds, content = pid)
 # in GPU_RSYNC_DIR and may only take a slot once fewer than `slots` live tickets are ahead of it (FIFO), so ~40
 # polling jobs no longer race and a loser waits for tens of minutes. Tickets of dead pids are pruned by whoever
@@ -211,6 +216,7 @@ rsync() {
 	local i fd rc t me f pos p noted=0 note=${GPU_RSYNC_NOTE_S:-60} t0=$SECONDS LC_COLLATE=C
 	if (( slots <= 0 )); then command rsync --bwlimit="$bw" "$@"; return; fi
 	local nextnote=$(( note < 5 ? note : 5 ))
+	wait_note B
 	mkdir -p "$dir" 2>/dev/null && chmod 1777 "$dir" 2>/dev/null
 	# Shared by every user on this host (gamedev, christian, core): the slot locks are created world-writable and
 	# opened read-only (flock needs no write access), so a lock another user created no longer fails `exec >` and
@@ -236,6 +242,7 @@ rsync() {
 			for ((i = 1; i <= slots; i++)); do
 				{ exec {fd}<"$dir/slot.$i.lock"; } 2>/dev/null || continue
 				if flock -n "$fd"; then
+					wait_note E
 					(( noted )) && echo "gpu.sh: rsync slot after $((SECONDS - t0)) s" >&2
 					command rsync --bwlimit="$bw" "$@"; rc=$?
 					exec {fd}>&-
@@ -433,11 +440,13 @@ sync_tree_once() {
 	# queue here (one ssh session in all, not one per waiting job); the box lock below covers the other hosts.
 	[[ -e $lk ]] || { ( umask 0; : > "$lk" ) 2>/dev/null; }
 	{ exec {fd}<"$lk"; } 2>/dev/null || { echo "gpu.sh: cannot open the sync lock $lk" >&2; return 1; }
+	wait_note B
 	if ! flock -w "${GPU_SYNC_LOCK_WAIT_S:-1800}" "$fd"; then
-		exec {fd}<&-; echo "gpu.sh: waited $((SECONDS - t0)) s for another job's copy of $name to $BOX; giving up" >&2; return 1
+		wait_note E; exec {fd}<&-; echo "gpu.sh: waited $((SECONDS - t0)) s for another job's copy of $name to $BOX; giving up" >&2; return 1
 	fi
 	(( SECONDS - t0 < 2 )) || echo "gpu.sh: waited $((SECONDS - t0)) s for another job's copy of $name to $BOX" >&2
-	box_lock "$name" || { exec {fd}<&-; return 1; }
+	box_lock "$name" || { wait_note E; exec {fd}<&-; return 1; }
+	wait_note E
 	h=$(tree_hash "$dir" "${paths[@]}") || { box_unlock; exec {fd}<&-; echo "gpu.sh: cannot hash $dir: $(cd "$dir" && find -L . -name .git -prune -o -name .godot -prune -o -printf '' 2>&1 | head -2 | tr '\n' ' ')(fix the tree; every box would fail the same way)" >&2; return 3; }
 	st=$("${SSHQ[@]}" "cat gpu/ws/$src/.tree-hash 2>/dev/null" </dev/null) || st=
 	if [[ $st == "$h" ]]; then
@@ -527,7 +536,24 @@ remote_locked() {
 	local cmd w=
 	cmd=$(printf '%q ' "$@")
 	(( ${GATE_WAIT:-0} > 0 )) && w="-E 197 -w $GATE_WAIT "
-	"${SSH[@]}" "flock -o ~/gpu/.gate flock $w-o ~/gpu/.lock bash -lc $(printf '%q' "$cmd")"
+	ssh_waiting "flock -o ~/gpu/.gate flock $w-o ~/gpu/.lock bash -lc " "$cmd"
+}
+
+# ssh_waiting <remote prefix up to the bash -lc> <command>: run it on the box. Under heavy (HEAVY_WAIT_FILE set) the time
+# until the locks in the prefix are held is recorded as a wait: the remote shell prints LOCK_HELD_MARK on stderr first, the
+# filter below turns it into the "E" line and drops it, and a session that ends without ever holding the lock closes its wait
+# at EOF. The exit status is ssh's, as before.
+LOCK_HELD_MARK=@@gpu-lock-held@@
+ssh_waiting() {
+	local prefix=$1 cmd=$2
+	if [[ -z ${HEAVY_WAIT_FILE:-} ]]; then "${SSH[@]}" "$prefix$(printf '%q' "$cmd")"; return; fi
+	wait_note B
+	"${SSH[@]}" "$prefix$(printf '%q' "echo $LOCK_HELD_MARK >&2; $cmd")" 2> >(
+		open=1
+		while IFS= read -r l || [[ -n $l ]]; do
+			if [[ $l == "$LOCK_HELD_MARK" ]]; then (( open )) && wait_note E; open=0; else printf '%s\n' "$l" >&2; fi
+		done
+		(( open )) && wait_note E)
 }
 
 # remote_shared <key> cmd...: like remote_locked, for CPU-only preparation (a headless --import, a release export). It holds
@@ -540,7 +566,7 @@ remote_shared() {
 	shift
 	cmd=$(printf '%q ' "$@")
 	(( ${GATE_WAIT:-0} > 0 )) && w="-E 197 -w $GATE_WAIT "
-	"${SSH[@]}" "flock $w-o ~/gpu/prep.$key.lock flock $w-s -o ~/gpu/.lock bash -lc $(printf '%q' "$cmd")"
+	ssh_waiting "flock $w-o ~/gpu/prep.$key.lock flock $w-s -o ~/gpu/.lock bash -lc " "$cmd"
 }
 
 # Parse errors in `run` (2026-11-26): headless Godot with a script it cannot parse idles instead of exiting, so a bench over a

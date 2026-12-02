@@ -14,7 +14,7 @@ fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 cut_fn() { awk -v f="$1() {" 'index($0, f) == 1 { on = 1; if ($0 ~ /}$/) { print; exit } } on { print } on && /^}$/ { exit }' "$src"; }
-fns=$(cut_fn remote_locked)$'\n'$(cut_fn remote_shared)
+fns=$(cut_fn wait_note)$'\n'"LOCK_HELD_MARK=@@gpu-lock-held@@"$'\n'$(cut_fn ssh_waiting)$'\n'$(cut_fn remote_locked)$'\n'$(cut_fn remote_shared)
 [[ $fns == *remote_locked*remote_shared* ]] || { echo "FAIL could not cut remote_locked/remote_shared out of $src"; exit 1; }
 printf '%s\n' "$fns" >"$h/fns.sh"
 # box <GATE_WAIT> function args...: one call as gpu.sh makes it, ending "rc=N".

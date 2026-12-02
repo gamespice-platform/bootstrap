@@ -49,6 +49,6 @@ ck "SEED_WS heals the copy before it lands" 'grep -q "import_heal \"\$tmp/import
 # (2026-11-28: also after each import try and on outputs linked from a sibling workspace, so at least 2.)
 ck "REMOTE_SUITE checks before and after its import" '[ "$(grep -c "n=\$(import_heal .godot/imported)" "$here/tools/gpu.sh")" -ge 2 ]'
 ck "REMOTE_SUITE checks every import try for missing outputs" 'grep -q "miss=\$(import_missing .)" "$here/tools/gpu.sh"'
-ck "REMOTE_SUITE runs one import per project at a time" 'grep -q "suite/import.\$project.lock" "$here/tools/gpu.sh"'
+ck "REMOTE_SUITE runs one import per project at a time" 'grep -q "suite/import.\$ikey.lock" "$here/tools/gpu.sh"'
 ck "SEED_WS gets GUARD_FN" 'grep -qF "\$GUARD_FN\"\$'"'"'\\n'"'"'\"\$SEED_WS\")" "$here/tools/gpu.sh"'
 exit $((fail > 0))
