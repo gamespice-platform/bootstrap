@@ -40,6 +40,7 @@ if withs is None:
     sys.exit(3)
 decl = val[True if True in val else "on"]["workflow_call"]["inputs"]
 inp = {k: withs.get(k, v.get("default")) for k, v in decl.items()}
+godot_was = inp["godot"]
 inp["godot"] = False  # fast checks only on the internal runner
 
 def lit(v):
@@ -65,6 +66,8 @@ for st in val["jobs"]["validate"]["steps"]:
     cond = str(st.get("if", ""))
     if "inputs.godot" in cond or "inputs.profiles" in cond or "inputs.perf" in cond:
         continue
+    if godot_was and "SHELL_COMMAND" in str(st.get("env", "")):
+        continue  # the repo's own command needs the Godot runtime this runner lacks (it runs on GitHub CI)
     if "actions/cache" in str(st.get("uses", "")) or "apt-get" in str(st.get("run", "")):
         continue
     st = walk(st)
