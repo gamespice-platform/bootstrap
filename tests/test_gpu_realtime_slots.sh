@@ -6,7 +6,7 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 home=$(mktemp -d); mkdir -p "$home/gpu"
 snip=$home/snip.sh
-{ echo 'person_here() { return 1; }'
+{ echo 'person_here() { return 1; }; fair_mark() { :; }; fair_clear() { :; }'
   sed -n "/^read -r -d '' REMOTE_SUITE <<'EOF'/,/^EOF\$/p" "$here/tools/gpu.sh" | sed '1d;$d' | sed '/^wsid=$/,$d'
   echo 'echo "START slot=$slot rt=${got:-}"'; } > "$snip"
 fail=0 holders=()

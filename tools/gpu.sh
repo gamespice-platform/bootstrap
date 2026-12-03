@@ -536,7 +536,8 @@ remote_locked() {
 	local cmd w=
 	cmd=$(printf '%q ' "$@")
 	(( ${GATE_WAIT:-0} > 0 )) && w="-E 197 -w $GATE_WAIT "
-	ssh_waiting "flock -o ~/gpu/.gate flock $w-o ~/gpu/.lock bash -lc " "$cmd"
+	# fair_excl (GUARD_FN) queues first, then execs the flock chain, so its ticket lives exactly as long as the job.
+	ssh_waiting "GPU_FAIR_T0=${GPU_FAIR_T0:-} bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_excl; exec "$@"') _ flock -o ~/gpu/.gate flock $w-o ~/gpu/.lock bash -lc " "$cmd"
 }
 
 # ssh_waiting <remote prefix up to the bash -lc> <command>: run it on the box. Under heavy (HEAVY_WAIT_FILE set) the time
@@ -671,6 +672,8 @@ excl() {
 	local tries=${GPU_GATE_YIELDS:-3} rc boxes
 	read -ra boxes <<< "${GPU_EXCL_BOXES:-staging staging02}"
 	[[ -z ${GPU_BOX:-} && ${#boxes[@]} -gt 1 ]] || tries=0
+	# Line position travels with the job: a requeue (rc 197) keeps its first-request time, so it is not sent to the back.
+	local GPU_FAIR_T0=${GPU_FAIR_T0:-$(date +%s)}
 	while :; do
 		pick_box
 		# Out of yields (or pinned to one box) the gate is still released every GPU_GATE_WAIT_LONG s (default 900; 0 = hold
@@ -757,6 +760,54 @@ learned_need_gb() { # <the job's "$*" as written to the stats file>
 # the Seat test, any Remote=no user session of ours (su, machinectl, a cron-style scope)
 # would lock the desktop out for good. Prints "BUSY ..." and returns 0 when somebody is there.
 read -r -d '' GUARD_FN <<'EOF' || true
+# Fair queue (2026-12-03). ~/gpu/.waiters holds one file per waiter, so the box needs no daemon and dead waiters expire:
+#   suite.<who>          a suite offer that found the gate or the lock taken; touched on every try, removed when it starts.
+#   excl.<epoch>.<pid>   an exclusive job (bake, frame timing, exec) in line; kept fresh by a toucher while its ssh lives.
+# An exclusive job waits (fair_excl) until it is first in line (oldest epoch) and, unless it has waited GPU_EXCL_DEFER_MAX_S
+# (default 600), until no suite offer has waited in the last GPU_WAITER_FRESH_S (180): a stream of exclusive jobs can no
+# longer keep the gate shut for the suites queued behind it. fair_pos prints a line per exclusive job: position, age.
+fair_dir() { local d=$HOME/gpu/.waiters; mkdir -p "$d" 2>/dev/null; echo "$d"; }
+fair_name() { printf '%s.%s' "$1" "$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' _ | cut -c1-80)"; }
+fair_mark() { local d; d=$(fair_dir); touch "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
+fair_clear() { local d; d=$(fair_dir); rm -f "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
+fair_live_excl() { find "$1" -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | sort -t. -k2,2n -k3,3n; }
+fair_suites() { find "$1" -maxdepth 1 -name 'suite.*' -newermt "${GPU_WAITER_FRESH_S:-180} seconds ago" 2>/dev/null | wc -l; }
+fair_excl() {
+	local d me t0 now ahead seen f w cap=${GPU_EXCL_DEFER_MAX_S:-600} top=$BASHPID pos said=
+	d=$(fair_dir); now=$(date +%s); t0=${GPU_FAIR_T0:-$now}; me=excl.$t0.$BASHPID
+	find "$d" -maxdepth 1 -mmin +30 -delete 2>/dev/null
+	: > "$d/$me"
+	( while kill -0 "$top" 2>/dev/null; do touch "$d/$me" 2>/dev/null; sleep 20; done; rm -f "$d/$me" ) </dev/null >/dev/null 2>&1 &
+	while :; do
+		now=$(date +%s)
+		# in line ahead of me: older requests, and any job that already left the line (it holds or is taking the gate)
+		ahead=0; seen=0
+		for f in $(fair_live_excl "$d"); do
+			if [ "$f" = "$me" ]; then seen=1; continue; fi
+			if [ "$seen" = 0 ] || grep -q '^running' "$d/$f" 2>/dev/null; then ahead=$((ahead + 1)); fi
+		done
+		w=$(fair_suites "$d")
+		pos=$((ahead + 1)); printf 'pos=%s suites_waiting=%s\n' "$pos" "$w" > "$d/$me"
+		if [ "$ahead" = 0 ] && { [ "$w" = 0 ] || [ $((now - t0)) -ge "$cap" ]; }; then echo running > "$d/$me"; break; fi
+		if [ "$ahead" != 0 ]; then
+			[ "$said" = "p$pos" ] || echo "gpu.sh: exclusive queue position $pos on $(hostname)" >&2; said=p$pos
+		else
+			[ "$said" = s ] || echo "gpu.sh: $w suite offer(s) are waiting; letting them in first (up to $cap s)" >&2; said=s
+		fi
+		sleep "${GPU_FAIR_POLL_S:-5}"
+	done
+}
+# fair_pos: one line per live exclusive ticket (position, age, state) and the suite offers waiting.
+fair_pos() {
+	local d n i=0 now t f
+	d=$(fair_dir); now=$(date +%s)
+	for f in $(fair_live_excl "$d"); do
+		i=$((i + 1)); t=${f#excl.}; t=${t%%.*}
+		echo "exclusive #$i waiting $((now - t)) s ($(tr '\n' ' ' < "$d/$f"))"
+	done
+	n=$(fair_suites "$d")
+	echo "suite offers waiting: $n; exclusive jobs in line: $i; est. wait for a new exclusive job: ~$(( i * ${GPU_EXCL_EST_S:-600} )) s"
+}
 person_here() {
 	local s p
 	for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
@@ -1222,6 +1273,7 @@ mkdir -p suite/.shim ws
 # Refuse to stage onto a nearly full disk (staging hit 0 avail 2026-11-10): the box answers BUSY and the job goes elsewhere.
 disk_gb=$(df -BG --output=avail "$HOME/gpu" 2>/dev/null | tail -1 | tr -dc 0-9)
 [ -z "$disk_gb" ] || [ "$disk_gb" -ge "${GPU_MIN_DISK_GB:-20}" ] || { echo "BUSY only ${disk_gb}G disk free (gpu.sh clean --apply)"; exit 0; }
+fair_mark suite "$who"
 flock -n .gate true || { echo "BUSY a GPU job is running or waiting"; exit 0; }
 exec 9>>.lock
 flock -n -s 9 || { echo "BUSY a GPU job is running"; exit 0; }
@@ -1268,6 +1320,7 @@ if [ "$#" -eq 2 ] && [ "$1" = ls-files ] && [ "$2" = '*.gd' ] && [ -f "${GPU_LS_
 exec /usr/bin/git "$@"
 SHIM
 chmod +x suite/.shim/git
+fair_clear suite "$who"
 echo "OK $wsid"
 read -r go mode sibs || exit 0
 [ "$go" = go ] || exit 0
@@ -2485,6 +2538,14 @@ case "${1:-}" in
 			printf '%-10s %s/%s suite slots free, %s GB free, %s\n' "$BOX" "$free" "$total" "$gb" "$state"
 			"${SSHQ[@]}" 'for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
 				echo "           running: $(cat "$w")"; done' 2>/dev/null || true
+			"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_pos')" 2>/dev/null | sed 's/^/           queue: /' || true
+		done
+		;;
+	fair)
+		# Queue position and wait estimate of the exclusive line (and suite offers waiting) on each box.
+		for b in ${2:-${GPU_BOX:-staging staging02}}; do
+			set_box "$b"; echo "== $BOX_DESC"
+			"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_pos')" || echo "(unreachable)"
 		done
 		;;
 	shot)
