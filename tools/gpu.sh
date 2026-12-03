@@ -777,7 +777,7 @@ fair_excl() {
 	d=$(fair_dir); now=$(date +%s); t0=${GPU_FAIR_T0:-$now}; me=excl.$t0.$BASHPID
 	find "$d" -maxdepth 1 -mmin +30 -delete 2>/dev/null
 	: > "$d/$me"
-	( while kill -0 "$top" 2>/dev/null; do touch "$d/$me" 2>/dev/null; sleep 20; done; rm -f "$d/$me" ) </dev/null >/dev/null 2>&1 &
+	( i=0; while kill -0 "$top" 2>/dev/null; do [ $((i % 10)) = 0 ] && touch "$d/$me" 2>/dev/null; i=$((i + 1)); sleep 2; done; rm -f "$d/$me" ) </dev/null >/dev/null 2>&1 &
 	while :; do
 		now=$(date +%s)
 		# in line ahead of me: older requests, and any job that already left the line (it holds or is taking the gate)
