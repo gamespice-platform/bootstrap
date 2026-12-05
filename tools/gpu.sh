@@ -627,8 +627,14 @@ run_release() {
 	local xrun=() drv=() args=() scene="" a
 	while [[ $1 != -- ]]; do xrun+=("$1"); shift; done; shift
 	while [[ $1 != -- ]]; do drv+=("$1"); shift; done; shift
+	# Only the engine's own arguments (before the first `--`) carry the scene and the editor-only flags; everything after `--`
+	# is the game's, passed through untouched, so `-- --probe-scene res://x.tscn` reaches the exported binary (2026-12-05: the
+	# scene was stripped and the probe silently ran its default).
+	local game_args=0
 	for a in "$@"; do
+		if (( game_args )); then args+=("$a"); continue; fi
 		case $a in
+			--) game_args=1; args+=("$a") ;;
 			res://*.tscn) [[ -n $scene ]] || scene=$a ;;
 			-d|--debug) echo "gpu.sh: --release ignores $a (editor-only)" >&2 ;;
 			*) args+=("$a") ;;
