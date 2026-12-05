@@ -1579,6 +1579,9 @@ EOF
 box_capacity() {
 	"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
 slots=$1 guard=$2 reserve=$3 need=$4; free=0; state=ok
+# 2026-12-05: a dead disk under ~/gpu (PH sdb I/O errors) made every lock open fail, which read as state gpu, 0/64
+# slots and blank running lines. A failing write probe is state io: the box is out, not busy.
+: >> .lock 2>/dev/null || { echo "0 $slots 0 io"; exit 0; }
 for n in $(seq 1 "$slots"); do exec {f}>>"suite.$n.lock"; flock -n "$f" && free=$((free+1)); exec {f}>&-; done
 avail=$(awk '"'"'/MemAvailable/ {print int($2/1048576)}'"'"' /proc/meminfo)
 # Free slots the memory beyond the reserve can also feed (a suite needs ~need GB to start).
@@ -2536,8 +2539,9 @@ case "${1:-}" in
 			set_box "$b"
 			read -r free total gb state < <(box_capacity)
 			printf '%-10s %s/%s suite slots free, %s GB free, %s\n' "$BOX" "$free" "$total" "$gb" "$state"
+			if [ "$state" = io ]; then echo "           disk I/O error under ~/gpu (nightly ph-sdb-io-errors-1): box is out of the pool"; continue; fi
 			"${SSHQ[@]}" 'for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
-				echo "           running: $(cat "$w")"; done' 2>/dev/null || true
+				{ r=$(cat "$w" 2>/dev/null) && [ -n "$r" ] && echo "           running: $r"; }; done' 2>/dev/null || true
 			"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_pos')" 2>/dev/null | sed 's/^/           queue: /' || true
 		done
 		;;
