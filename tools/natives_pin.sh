@@ -3,6 +3,7 @@
 #
 #   natives_pin.sh <repo> <tag> <addon> [libdir]   prints the pinned addon directory
 #   natives_pin.sh --project <dir>                 prints "<addon> <pinned dir>" per pin in <dir>/.gitignore
+#   natives_pin.sh --link <dir>                    relinks <dir>/addons/<addon> to its pin, exit 1 when it still loads another tag
 #
 # A project pins a native release in .gitignore ("# bootstrap-natives: gs-sim v0.2.34").
 # bootstrap.sh unpacks that release into the ONE shared checkout, so the library there is
@@ -70,6 +71,34 @@ pin() {
     rm -rf "$tmp"; TMP=""
     echo "$dest"
 }
+
+# --link: what hv does before a run, for callers that go round hv (gs_game_frozen_bench.sh runs gpu.sh directly, and a
+# worktree's links are copies of the main checkout's, which sat on gs-sim v0.2.12 while the pin said v0.2.45: the export
+# bundled the old library and the Rust server tick never ran). A missing link or a link into the shared checkout or another
+# tag's cache directory is relinked to this pin's; a link into a private build (~/wt) is kept. Then the stamp must match.
+if [ "${1:-}" = --link ]; then
+    [ -n "${2:-}" ] || die "usage: natives_pin.sh --link <dir>"
+    dir="$2"; bad=0
+    while read -r repo tag addon libdir; do
+        [ -n "$repo" ] || continue
+        link="$dir/addons/$addon"
+        cur="$(readlink -f "$link" 2>/dev/null || true)"
+        # No stamp on the current target = built here or tracked in git (gs-net): not fetched, nothing to compare (as hv).
+        if [ -e "$link" ] && [ ! -f "$cur/$libdir/.natives-$PLAT" ]; then continue; fi
+        case "$cur" in
+            /home/*/wt/*) ;;
+            *) if [ ! -e "$link" ] || [ -L "$link" ]; then
+                   want="$(pin "$repo" "$tag" "$addon" "$libdir")"
+                   [ "$(readlink "$link" 2>/dev/null)" = "$want" ] || { mkdir -p "$dir/addons"; ln -sfn "$want" "$link"; echo "natives_pin: $link -> $want (pinned $tag)" >&2; }
+                   cur="$want"
+               fi ;;
+        esac
+        have="$(cut -d' ' -f1 "$cur/$libdir/.natives-$PLAT" 2>/dev/null || true)"
+        case "$cur" in /home/*/wt/*) have="${have%%+*}" ;; esac
+        if [ "$have" != "$tag" ]; then echo "natives_pin: $link loads $repo '${have:-no stamp}' but $dir pins $tag" >&2; bad=1; fi
+    done < <(pins_of "$dir")
+    exit $bad
+fi
 
 if [ "${1:-}" = --project ]; then
     [ -n "${2:-}" ] || die "usage: natives_pin.sh --project <dir>"
