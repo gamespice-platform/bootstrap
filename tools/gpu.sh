@@ -2219,6 +2219,8 @@ shot_cmd() {
 	# route_cmd) or ~/godot/<project>. The box keeps one shot copy per name, so worktrees do not collide.
 	if [[ -n ${SHOT_DIR:-} ]]; then [[ -f $SHOT_DIR/project.godot && $project == "$(basename "$SHOT_DIR")" ]] || die "SHOT_DIR $SHOT_DIR is not the project $project"
 	else project_dir "$project"; SHOT_DIR=$(proj_src "$project"); fi
+	# The real directory: rsync 3.5 refuses to write through a symlink another user owns (rc 3, no frames back).
+	SHOT_DIR=$(cd -P "$SHOT_DIR" && pwd) || die "SHOT_DIR $SHOT_DIR cannot be entered"
 	[[ $# -gt 0 ]] || die "shot $project: which command?"
 	unwrap "$@"
 	case ${UW_REST[0]} in tools/*.sh|./tools/*.sh|xvfb-run|godot) ;;
