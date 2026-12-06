@@ -1033,6 +1033,8 @@ function Warn-RunningGodot {
 # fetch failed (warned loudly). Runs before the copy, so -Copy carries the files too.
 $script:addonLocksDone = @{}
 function Get-AddonLocks ($proj, $src) {
+    # A parallel link worker has the functions but not the script-level table below, so make it here.
+    if ($null -eq $script:addonLocksDone) { $script:addonLocksDone = @{} }
     if ($script:addonLocksDone[$src]) { return $true }
     $script:addonLocksDone[$src] = $true
     $fetcher = Join-Path $repoDir 'tools\fetch_lock.ps1'
@@ -1041,6 +1043,8 @@ function Get-AddonLocks ($proj, $src) {
     foreach ($f in 'source.lock.json', 'content.lock.json') {
         $lock = Join-Path $d $f
         if (-not (Test-Path $lock)) { continue }
+        # content.lock.json only matters here when it pins something into an addon folder; a lock that pins none has nothing to fetch.
+        if ($f -eq 'content.lock.json' -and -not (Select-String -Path $lock -Pattern '"into"\s*:\s*"addons/' -Quiet)) { continue }
         $global:LASTEXITCODE = 0
         if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' -KeepExisting } else { & $fetcher $lock -KeepExisting }
         if ($LASTEXITCODE -ne 0) {
@@ -1353,6 +1357,8 @@ function Link-Many ($targets) {
     $par    = @($targets | Where-Object { $serial -notcontains $_ })
     foreach ($p in $serial) { Link-Addons $p; Link-Content $p }
     if ($par.Count -le 1) { foreach ($p in $par) { Link-Addons $p; Link-Content $p }; return }
+    # Fetch every addon repo's pinned binaries once, here, before the workers start (a worker re-checks, finds the files, and moves on).
+    foreach ($p in $par) { foreach ($a in @(Get-LinksFor $p)) { [void](Get-AddonLocks $p (Get-AddonSource $a)) } }
     Write-Host "linking with $Jobs parallel jobs (PowerShell $($PSVersionTable.PSVersion))"
 
     $iss = [initialsessionstate]::CreateDefault()
