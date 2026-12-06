@@ -1250,6 +1250,41 @@ stage_sibling() {
 	echo "$name=$fp"
 }
 
+# link_dirs <dir>: "<link path>\t<real target>" for each directory link at depth 1-2, outside addons/, that points out of
+# the project: FC's maps/imported_dm -> fc-dm-maps/maps, worlds_dm -> fc-dm-maps/worlds (4.2 GB, 25k files with the surf
+# pair). shot_on copied them with --copy-links inside every worktree's shot copy (2026-12-06: a 652 s upload before an FC
+# view-model anim_review); stage_link_dir now ships each one once per box and content.
+link_dirs() {
+	local d=${1%/} l t real
+	real=$(readlink -f "$d") || return 0
+	while IFS= read -r l; do
+		t=$(readlink -f "$l") || continue
+		[[ -d $t && $t != "$real" && $t != "$real"/* ]] || continue
+		printf '%s\t%s\n' "${l#"$d"/}" "$t"
+	done < <(find "$d/" -mindepth 1 -maxdepth 2 -type l -not -path "$d/addons/*" -not -path '*/.godot/*' -not -path '*/.git/*' 2>/dev/null)
+}
+
+# stage_link_dir <real dir>: like stage_sibling for a linked folder's whole content (git-ignored map output included, links
+# followed), into ~/gpu/sib/link_<path>/<fingerprint>/ on $BOX, hard-linked to the previous version for unchanged files.
+# Prints "<store name>/<fingerprint>". An unchanged folder costs one find here and one ssh round trip.
+stage_link_dir() {
+	local t=${1%/} key fp list rs=(-e "$RSH")
+	key=link$(printf '%s' "$t" | tr -c 'A-Za-z0-9._-' '_')
+	list=$(mktemp)
+	( cd "$t" && LC_ALL=C find -L . \( -name .git -o -name .godot \) -prune -o -type f -printf '%P\0' ) >"$list" || { rm -f "$list"; return 1; }
+	fp=$( ( cd "$t" && LC_ALL=C find -L . \( -name .git -o -name .godot \) -prune -o -type f -printf '%P %s %T@\n' ) | LC_ALL=C sort | sha1sum | cut -c1-16 )
+	if ! "${SSHQ[@]}" "[ -f ~/gpu/sib/$key/$fp/.complete ] && touch ~/gpu/sib/$key/$fp/.complete" </dev/null; then
+		"${SSHQ[@]}" "mkdir -p ~/gpu/sib/$key" </dev/null || { rm -f "$list"; return 1; }
+		local tmp="gpu/sib/$key/.tmp.$fp.$$"
+		echo "gpu.sh: staging $t on $BOX (once per content; later shots reuse it)" >&2
+		rsync -a --copy-links --from0 --files-from="$list" "${rs[@]}" \
+			--link-dest="$REMOTE_HOME/gpu/sib/$key/latest/" "$t/" "$HOST:$tmp/" || { rm -f "$list"; return 1; }
+		"${SSHQ[@]}" "cd ~/gpu/sib/$key && touch .tmp.$fp.$$/.complete && { mv -T .tmp.$fp.$$ $fp 2>/dev/null || rm -rf .tmp.$fp.$$; } && ln -sfn $fp latest" </dev/null || { rm -f "$list"; return 1; }
+	fi
+	rm -f "$list"
+	echo "$key/$fp"
+}
+
 # Runs on the laptop, as one ssh session that holds every lock for the whole job: it
 # answers "OK <wsid>" or BUSY, waits for "go" (sent once the copy is there), runs the suite and
 # ends with its exit code. <wsid> is the workspace it took: ws/<project>, or ws/<project>~N when that
@@ -2081,6 +2116,31 @@ PY
 # One try on the current box (set_box), in a subshell: exit 75 = not taken, 76 = did not
 # answer, else the tool's own exit code. SHOT_STAGE / SHOT_PULL are directories (the same
 # absolute path on both sides): staged ones are copied over first, pulled ones copied back.
+# Copy-back options: -rlt, never -a. The checkout frames go back to is often another user's (~/wt/<name> made by christian,
+# the copy run as gamedev): -a's chgrp of "." failed "Operation not permitted", rsync ended rc 23 and the caller read it as
+# "could not copy the frames back" (2026-12-06, gs_game_visual_judge.sh: "no clips under screenshots/anim_review").
+# --omit-dir-times: setting a directory's mtime needs its owner too.
+PULL_RS=(-rltz --omit-dir-times)
+
+# pull_report <rsync rc> <what> <local dir> <newline list of paths under it, or "">: one line on a copy-back that did not
+# exit 0. rc 23/24 is partial (an attribute or a vanished file): with a list, it says whether every listed file arrived.
+pull_report() {
+	local prc=$1 what=$2 dir=$3 list=$4 f n=0 miss=()
+	if [[ ($prc == 23 || $prc == 24) && -n $list ]]; then
+		while IFS= read -r f; do
+			[[ -n $f ]] || continue
+			n=$((n + 1)); [[ -s $dir/$f ]] || miss+=("$f")
+		done <<<"$list"
+		if (( ${#miss[@]} == 0 )); then
+			echo "gpu.sh: $what: all $n file(s) came back from $BOX (rsync rc $prc: attributes only)" >&2
+		else
+			echo "gpu.sh: could not copy ${#miss[@]} of $n file(s) of $what back from $BOX (rsync rc $prc), e.g. ${miss[*]:0:3}" >&2
+		fi
+		return 0
+	fi
+	echo "gpu.sh: could not copy $what back from $BOX (rsync rc $prc)" >&2
+}
+
 shot_on() {
 	local down=$1 limit=$2; shift 2
 	local reply rc= line d
@@ -2089,8 +2149,19 @@ shot_on() {
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] && echo "gpu.sh: $BOX: $reply" >&2; exit 75; }
-	local rs=(-e "$RSH")
-	sync_loopsafe "$SHOT_DIR" "$project" "shot/$project" return || { rc=$?; echo "gpu.sh: copying $project to $BOX failed" >&2; (( rc != 3 )) || { echo "gpu.sh: ERROR the tree cannot be hashed, so no box can take it; NOT falling back to llvmpipe" >&2; exit 3; }; exit 75; }
+	local rs=(-e "$RSH") lk lt kv lx=() relink=
+	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
+	if [[ ${GPU_SHOT_STAGE_LINKS:-1} != 0 ]]; then
+		while IFS=$'\t' read -r lk lt; do
+			kv=$(stage_link_dir "$lt") || { echo "gpu.sh: staging $lk on $BOX failed; it goes with the copy" >&2; continue; }
+			lx+=(--exclude "/$lk")
+			relink+="rm -rf ./$(printf '%q' "$lk") && mkdir -p ./$(printf '%q' "$(dirname "$lk")") && ln -sfn ~/gpu/sib/$kv ./$(printf '%q' "$lk") && "
+		done < <(link_dirs "$SHOT_DIR")
+	fi
+	sync_loopsafe "$SHOT_DIR" "$project" "shot/$project" return "${lx[@]}" || { rc=$?; echo "gpu.sh: copying $project to $BOX failed" >&2; (( rc != 3 )) || { echo "gpu.sh: ERROR the tree cannot be hashed, so no box can take it; NOT falling back to llvmpipe" >&2; exit 3; }; exit 75; }
+	if [[ -n $relink ]]; then
+		"${SSHQ[@]}" "cd ~/gpu/shot/$project && ${relink}true" </dev/null || { echo "gpu.sh: linking the staged map folders into shot/$project on $BOX failed" >&2; exit 75; }
+	fi
 	for d in "${SHOT_STAGE[@]}"; do
 		"${SSHQ[@]}" "mkdir -p $(printf '%q' "$d")" && rsync -az "${rs[@]}" "$d/" "$HOST:$d/" || exit 75
 	done
@@ -2102,21 +2173,24 @@ shot_on() {
 	# No exit code: the box refused after the probe (a lock was taken meanwhile) or the link
 	# went. Run it somewhere else rather than report a result nobody saw.
 	[[ -n $rc ]] || { echo "gpu.sh: $BOX gave no result" >&2; exit 75; }
-	rsync -az "${rs[@]}" --files-from=":gpu/shot/$project.files" "$HOST:gpu/shot/$project/" "$SHOT_DIR/" ||
-		echo "gpu.sh: could not copy the frames back from $BOX" >&2
+	local files prc=0
+	files=$("${SSHQ[@]}" "cat ~/gpu/shot/$project.files" 2>/dev/null </dev/null)
+	rsync "${PULL_RS[@]}" "${rs[@]}" --files-from=":gpu/shot/$project.files" "$HOST:gpu/shot/$project/" "$SHOT_DIR/" || prc=$?
+	(( prc == 0 )) || pull_report "$prc" "the frames" "$SHOT_DIR" "$files"
 	for d in "${SHOT_PULL[@]}"; do
-		mkdir -p "$d"; rsync -az "${rs[@]}" "$HOST:$d/" "$d/" || echo "gpu.sh: could not copy $d back from $BOX" >&2
+		mkdir -p "$d"; prc=0; rsync "${PULL_RS[@]}" "${rs[@]}" "$HOST:$d/" "$d/" || prc=$?
+		(( prc == 0 )) || pull_report "$prc" "$d" "$d" ""
 	done
 	# A black or tiny PNG looks like a result; fail loudly instead (rc 1 if the tool said 0).
 	local f bad=0
 	while IFS= read -r f; do
 		[[ -n $f ]] || continue
 		check_frame "$SHOT_DIR/$f" || bad=1
-	done < <("${SSHQ[@]}" "cat ~/gpu/shot/$project.files" 2>/dev/null)
+	done <<<"$files"
 	# 77 = blank: shot_cmd stops offloading and renders here, with a visible message.
 	if [[ $bad == 1 && $rc == 0 ]]; then
 		echo "gpu.sh: WARN $BOX returned a blank frame (see above); discarding it" >&2
-		while IFS= read -r f; do [[ -n $f ]] && rm -f "$SHOT_DIR/$f"; done < <("${SSHQ[@]}" "cat ~/gpu/shot/$project.files" 2>/dev/null)
+		while IFS= read -r f; do [[ -n $f ]] && rm -f "$SHOT_DIR/$f"; done <<<"$files"
 		exit 77
 	fi
 	exit "$rc"
@@ -2590,7 +2664,7 @@ case "${1:-}" in
 		for d in "${SHOT_STAGE[@]}"; do "${SSHQ[@]}" "mkdir -p $(printf '%q' "$d")" && rsync -az "${rs[@]}" "$d/" "$HOST:$d/"; done
 		# Shared lock, like a suite or a shot: a render does not need the box to itself and must not wait out a suite.
 		rc=0; "${SSH[@]}" "flock -o -s ~/gpu/.lock timeout ${GPU_TIMEOUT:-1800} $REMOTE_HOME/gpu/blender/blender $(printf '%q ' "$@")" || rc=$?
-		for d in "${SHOT_PULL[@]}"; do mkdir -p "$d"; rsync -az "${rs[@]}" "$HOST:$d/" "$d/" || true; done
+		for d in "${SHOT_PULL[@]}"; do mkdir -p "$d"; rsync "${PULL_RS[@]}" "${rs[@]}" "$HOST:$d/" "$d/" || true; done
 		exit "$rc"
 		;;
 	py)
