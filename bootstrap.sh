@@ -937,6 +937,30 @@ COPY_ADDONS=0
 LINKS_MADE=0
 LINKED_PROJECTS=0
 
+# An addon repository may keep its binaries out of git and pin them in its own locks: source.lock.json (everything
+# untracked, restored in place; zz-modern-weapons' 242 GLBs and textures since e5bcb98) and content.lock.json
+# (only the entries that land inside an addon folder, "into": "addons/..."; fc-weapons' models; a pack-shaped entry
+# like zz-modern-weapons' "into": "assets" is the runtime pack, not the source, and is left to the cloud).
+# Linking the scripts alone gave a checkout with no models, and ZeeArtDress fell back to a stand-in silently.
+# Hash-checked, present files skipped, once per repo per run. Returns 1 when a fetch failed (warned loudly).
+ADDON_LOCKS_DONE=" "
+fetch_addon_locks() {   # <proj> <source repo>
+    local proj="$1" src="$2" d="$PROJECTS_DIR/$2" f rc=0
+    case "$ADDON_LOCKS_DONE" in *" $src "*) return 0 ;; esac
+    ADDON_LOCKS_DONE="$ADDON_LOCKS_DONE$src "
+    [ -x "$REPO_DIR/tools/fetch_lock.sh" ] || return 0
+    for f in source.lock.json content.lock.json; do
+        [ -f "$d/$f" ] || continue
+        if [ "$f" = content.lock.json ]; then
+            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" --only 'addons/*' || rc=1
+        else
+            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" || rc=1
+        fi
+        [ "$rc" = 0 ] || { warn "$proj" "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run $src/fetch-source.sh with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"; break; }
+    done
+    return $rc
+}
+
 link_addons() {
     local proj="$1"; local dir="$PROJECTS_DIR/$proj"
     [ -d "$dir" ] || { warn "$proj" "not cloned, so nothing to link"; return 0; }
@@ -971,6 +995,7 @@ link_addons() {
             fi
             continue
         fi
+        fetch_addon_locks "$proj" "$src" || true
         if [ -n "$(current_addon_dir "$addon")" ]; then
             warn "$proj" "addons/$addon is a legacy name (deprecated; $src at $(git -C "$PROJECTS_DIR/$src" describe --tags --always 2>/dev/null) still holds it): rename it to addons/$(current_addon_dir "$addon")"
         fi
@@ -1794,6 +1819,18 @@ export_game_run() {
         [ -n "$lib" ] || { echo "${RED}$ext lists no Linux x86_64 library, so the build would run without it. Run ./bootstrap.sh $proj to fetch it (GS_NATIVES=none exports without).${OFF}" >&2; missing=1; }
     done <<< "$(export_natives "$dir" linux)"
     [ "$missing" = 0 ] || [ "${GS_NATIVES:-}" = none ] || return 1
+
+    # Every linked addon's pinned binaries must be here: the export packs what is on disk, so a missing model ships as a stand-in.
+    local a asrc bad=0; ADDON_LOCKS_DONE=" "
+    while read -r a; do
+        [ -n "$a" ] || continue
+        asrc="$(addon_source "$a")"
+        fetch_addon_locks "$proj" "$asrc" || bad=1
+    done <<< "$(links_for "$proj")"
+    if [ "$bad" = 1 ] && [ "${GS_EXPORT_ALLOW_MISSING:-}" != 1 ]; then
+        echo "${RED}$proj: an addon's pinned files could not be fetched (see above), so the build would draw stand-ins for them. Fix the CDN, or GS_EXPORT_ALLOW_MISSING=1 exports anyway.${OFF}" >&2
+        return 1
+    fi
 
     exe="$(export_path "$proj")"; out="$(dirname "$exe")"; log="$out/export.log"
     mkdir -p "$out" || return 1

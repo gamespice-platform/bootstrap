@@ -1027,6 +1027,30 @@ function Warn-RunningGodot {
     if ($busy.Count -gt 0) { Warn '' "Godot is running from $projectsDir (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')); it can hold files open and make copies fail. Close it first." }
 }
 
+# An addon repository may keep its binaries out of git and pin them in its own locks (bootstrap.sh's fetch_addon_locks has the
+# reasoning): source.lock.json (everything untracked, restored in place) and content.lock.json (only entries that land inside
+# an addon folder, "into": "addons/..."). Hash-checked, present files skipped, once per repo per run. Returns $false when a
+# fetch failed (warned loudly). Runs before the copy, so -Copy carries the files too.
+$script:addonLocksDone = @{}
+function Get-AddonLocks ($proj, $src) {
+    if ($script:addonLocksDone[$src]) { return $true }
+    $script:addonLocksDone[$src] = $true
+    $fetcher = Join-Path $repoDir 'tools\fetch_lock.ps1'
+    if (-not (Test-Path $fetcher)) { return $true }
+    $d = Join-Path $projectsDir $src
+    foreach ($f in 'source.lock.json', 'content.lock.json') {
+        $lock = Join-Path $d $f
+        if (-not (Test-Path $lock)) { continue }
+        $global:LASTEXITCODE = 0
+        if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' } else { & $fetcher $lock }
+        if ($LASTEXITCODE -ne 0) {
+            Warn $proj "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run fetch-source with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"
+            return $false
+        }
+    }
+    return $true
+}
+
 function Link-Addons ($proj) {
     # NOTHING here returns silently. The version this replaces began with
     # `if ($addons.Count -eq 0) { return }` before it had even looked at the
@@ -1067,6 +1091,7 @@ function Link-Addons ($proj) {
             } else { Err $proj "source missing: $src\addons\$addon" }
             continue
         }
+        [void](Get-AddonLocks $proj $src)
         if ($legacyAddonDirs.ContainsKey($addon)) {
             $at = git -C (Join-Path $projectsDir $src) describe --tags --always 2>$null
             Warn $proj "addons/$addon is a legacy name (deprecated; $src at $at still holds it): rename it to addons/$($legacyAddonDirs[$addon])"
@@ -1986,6 +2011,14 @@ function Export-GameRun ($want, $proj, $dir) {
         Err 'export' "$($n.Ext) lists no Windows x86_64 library, so the build would run without it. Run .\bootstrap.ps1 $proj to fetch it (`$env:GS_NATIVES = 'none' exports without)."
     }
     if ($bare.Count -gt 0 -and $env:GS_NATIVES -ne 'none') { return $false }
+
+    # Every linked addon's pinned binaries must be here: the export packs what is on disk, so a missing model ships as a stand-in.
+    $script:addonLocksDone = @{}; $lockBad = $false
+    foreach ($a in @(Get-LinksFor $proj)) { if (-not (Get-AddonLocks $proj (Get-AddonSource $a))) { $lockBad = $true } }
+    if ($lockBad -and $env:GS_EXPORT_ALLOW_MISSING -ne '1') {
+        Err 'export' "$proj`: an addon's pinned files could not be fetched (see above), so the build would draw stand-ins for them. Fix the CDN, or `$env:GS_EXPORT_ALLOW_MISSING = '1' exports anyway."
+        return $false
+    }
 
     $exe = Get-ExportPath $proj
     $outDir = Split-Path $exe -Parent
