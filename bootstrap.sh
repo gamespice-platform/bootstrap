@@ -952,9 +952,9 @@ fetch_addon_locks() {   # <proj> <source repo>
     for f in source.lock.json content.lock.json; do
         [ -f "$d/$f" ] || continue
         if [ "$f" = content.lock.json ]; then
-            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" --only 'addons/*' || rc=1
+            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" --only "addons/*" --keep-existing || rc=1
         else
-            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" || rc=1
+            "$REPO_DIR/tools/fetch_lock.sh" "$d/$f" --keep-existing || rc=1
         fi
         [ "$rc" = 0 ] || { warn "$proj" "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run $src/fetch-source.sh with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"; break; }
     done

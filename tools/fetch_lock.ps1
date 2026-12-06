@@ -1,5 +1,6 @@
 # THE one fetcher on Windows: fetch exactly what a repo's content.lock.json names, hash-checked, once (present files skipped).
-#   .\tools\fetch_lock.ps1 <content.lock.json> [-Root DIR] [-From BASE] [-Cdn URL] [-Cfg DIR] [-Except a,b] [-Only a,b] [-Packs DIR] [-Jobs N] [-List] [-TrustDevCa]
+# -KeepExisting: write only MISSING files; never overwrite one that is there, neither trust nor write the .gs-pack stamp (see fetch_lock.sh --keep-existing).
+#   .\tools\fetch_lock.ps1 <content.lock.json> [-Root DIR] [-From BASE] [-Cdn URL] [-Cfg DIR] [-Except a,b] [-Only a,b] [-Packs DIR] [-Jobs N] [-List] [-TrustDevCa] [-KeepExisting]
 # -TrustDevCa ($env:GS_TRUST_DEV_CA=1): when the CDN is the dev one on the TMC local CA (https://x-tmc-storez) and Windows does not trust it, import
 # <cdn>/tmc-local-ca.crt into Cert:\CurrentUser\Root (tools\gs_cdn.ps1); without it an interactive run asks first.
 # Same behaviour as fetch_lock.sh, which documents the lock, the item names (id, name half, into, kind, repo; globs) and the cfg/content
@@ -8,7 +9,7 @@
 # Every file is still hash-checked and a failed pack is named on the error stream (exit 1) while the others carry on.
 # gs-bootstrap\.env, the lock's origin and mirrors, https://content.gamespice.net. (-Skip is the older name of -Except.)
 param([Parameter(Mandatory)][string]$Lock, [string]$Root, [string]$From, [string]$Cdn, [string]$Cfg, [string]$Packs, [int]$Jobs = -1,
-      [Alias('Skip')][string[]]$Except = @(), [string[]]$Only = @(), [switch]$List, [switch]$TrustDevCa)
+      [Alias('Skip')][string[]]$Except = @(), [string[]]$Only = @(), [switch]$List, [switch]$TrustDevCa, [switch]$KeepExisting)
 # -File passes `-Only a,b` as ONE string "a,b"; split it so both forms of calling work (5.1 and 7).
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Except = @($Except | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -95,7 +96,7 @@ foreach ($p in $doc.packs) {
     $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(Pin $p $bases[0])"
     $out = if ($kind -eq 'pack') { Join-Path $Packs $pre } else { Join-Path $Root $p.into }
     $stamp = Join-Path $out '.gs-pack'
-    if ((Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
+    if (-not $KeepExisting -and (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
     try {
         $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out '.manifest.json' }
         Fetch "$pre/manifest.json" $man '' $p
@@ -107,7 +108,7 @@ foreach ($p in $doc.packs) {
             if ($f.path.StartsWith('/') -or ($f.path -split '/') -contains '..') { throw "unsafe path $($f.path)" }
             $obj = "$pre/objects/$($f.sha256.Substring(0,2))/$($f.sha256)"
             if ($kind -eq 'pack') { $dest = Join-Path $out "objects/$($f.sha256.Substring(0,2))/$($f.sha256)"; if ((Test-Path $dest) -or $seen[$dest]) { continue }; $seen[$dest] = $true }
-            else { $dest = Join-Path $out $f.path; if ((Test-Path $dest) -and ((Get-Item $dest).Length -eq $f.size)) { continue } }
+            else { $dest = Join-Path $out $f.path; if ((Test-Path $dest) -and ($KeepExisting -or ((Get-Item $dest).Length -eq $f.size))) { continue } }
             [pscustomobject]@{ Obj = $obj; Dest = $dest; Sha = $f.sha256; Size = [long]$f.size }
         })
         $bytes = [long]0; foreach ($t in $todo) { $bytes += $t.Size }

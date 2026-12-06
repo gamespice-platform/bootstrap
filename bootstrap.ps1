@@ -1042,7 +1042,7 @@ function Get-AddonLocks ($proj, $src) {
         $lock = Join-Path $d $f
         if (-not (Test-Path $lock)) { continue }
         $global:LASTEXITCODE = 0
-        if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' } else { & $fetcher $lock }
+        if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' -KeepExisting } else { & $fetcher $lock -KeepExisting }
         if ($LASTEXITCODE -ne 0) {
             Warn $proj "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run fetch-source with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"
             return $false

@@ -1,7 +1,10 @@
 #!/bin/bash
 # THE one fetcher: fetch exactly what a repo's content.lock.json names, hash-checked, once (resumable, present files skipped).
 #   tools/fetch_lock.sh <content.lock.json> [--root DIR] [--from BASE|--cdn URL] [--cfg DIR] [--skip|--except ITEM[,ITEM]]
-#                       [--only ITEM[,ITEM]] [--packs DIR] [--jobs N] [--list]
+#                       [--only ITEM[,ITEM]] [--packs DIR] [--jobs N] [--list] [--keep-existing]
+# --keep-existing: write only files that are MISSING; a file already there (a tracked source file edited since the lock was
+#   written, or a different size) is never overwritten, the .gs-pack stamp is neither trusted nor written. bootstrap uses it on
+#   addon repos, whose source.lock.json also pins tracked files: a stale lock must not revert a developer's work.
 # HOW MANY AT ONCE: --jobs N / GS_FETCH_JOBS (default 8) is the number of downloads in flight, across packs and across the files
 #   of one pack; 0 = unlimited (no hard cap); 1 = one file at a time, packs in lock order, as before. Every file is still
 #   hash-checked, a failure is reported per pack on stderr and the exit code is 1, other packs carry on.
@@ -27,7 +30,7 @@ LOCK="${1:?usage: fetch_lock.sh <content.lock.json> [--root DIR] [--from BASE|--
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; CFG=""; CDN="${GS_CDN_URL:-}"; LIST=0
 [ -f "$LOCK" ] || { echo "fetch_lock: no $LOCK, nothing pinned"; exit 0; }
 ROOT="$(cd "$(dirname "$LOCK")" && pwd)"
-FROM="${GS_PACKS_FROM:-}"; SKIP=""; ONLY=""; PACKS=""; JOBS="${GS_FETCH_JOBS:-8}"
+KEEP=0; FROM="${GS_PACKS_FROM:-}"; SKIP=""; ONLY=""; PACKS=""; JOBS="${GS_FETCH_JOBS:-8}"
 while [ $# -gt 0 ]; do
     case $1 in
         --root) ROOT="$(cd "${2:?}" && pwd)"; shift 2 ;;
@@ -37,6 +40,7 @@ while [ $# -gt 0 ]; do
         --cdn) CDN="${2:?}"; shift 2 ;;
         --cfg) CFG="${2:?}"; shift 2 ;;
         --list) LIST=1; shift ;;
+        --keep-existing) KEEP=1; shift ;;
         --jobs) JOBS="${2:?}"; shift 2 ;;
         --only) ONLY="$ONLY,${2:?}"; shift 2 ;;
         *) echo "fetch_lock: unknown argument $1" >&2; exit 2 ;;
@@ -45,11 +49,12 @@ done
 [ "${GS_PACKS_FROM:-}" = none ] || [ "$FROM" = none ] && { echo "fetch_lock: GS_PACKS_FROM=none, nothing fetched"; exit 0; }
 case "$JOBS" in ''|*[!0-9]*) echo "fetch_lock: --jobs / GS_FETCH_JOBS needs a number (0 = unlimited), got '$JOBS'" >&2; exit 2 ;; esac
 command -v python3 >/dev/null || { echo "fetch_lock: python3 is needed" >&2; exit 2; }
-exec python3 -I - "$LOCK" "$ROOT" "$FROM" "$SKIP" "$ONLY" "$PACKS" "$HERE" "$CFG" "$CDN" "$LIST" "$JOBS" <<'PY'
+exec python3 -I - "$LOCK" "$ROOT" "$FROM" "$SKIP" "$ONLY" "$PACKS" "$HERE" "$CFG" "$CDN" "$LIST" "$JOBS" "$KEEP" <<'PY'
 import base64, fnmatch, hashlib, json, math, os, ssl, sys, time, urllib.request, urllib.error, zlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
-lock, root, base, skip, only, packs, here, cfg, cdn, listing, jobs = sys.argv[1:12]
+lock, root, base, skip, only, packs, here, cfg, cdn, listing, jobs, keep = sys.argv[1:13]
+keep = keep == "1"
 skip = {s for s in skip.split(",") if s}; only = {s for s in only.split(",") if s}
 doc = json.load(open(lock))
 if doc.get("format") != 1: sys.exit("fetch_lock: unsupported lock format")
@@ -303,7 +308,7 @@ def do_pack(p):
     if w: print("skip", pid, "(%s)" % w); return 0
     out = os.path.join(root, into); stamp = os.path.join(out, ".gs-pack")
     want = "%s %s %s" % (pid, ver, stamp_sha)
-    if os.path.exists(stamp) and open(stamp).read().strip() == want:
+    if not keep and os.path.exists(stamp) and open(stamp).read().strip() == want:
         print("have", pid, ver); return 0
     try:
         pre = "%s/%s" % (pid, ver)
@@ -316,7 +321,7 @@ def do_pack(p):
             rel = f["path"]
             if rel.startswith("/") or ".." in rel.split("/"): raise IOError("unsafe path " + rel)
             dest = os.path.join(out, rel)
-            if not (os.path.exists(dest) and os.path.getsize(dest) == f["size"]): todo.append((dest, f))
+            if not (os.path.exists(dest) and (keep or os.path.getsize(dest) == f["size"])): todo.append((dest, f))
         total = sum(f["size"] for _, f in todo); n = len(files)
         if todo:
             print("fetching %s %s: %d files, %.1f MB%s" % (pid, ver, len(todo), total / 1048576,
@@ -327,7 +332,7 @@ def do_pack(p):
             with PLOCK: pg["file"] += 1
         run_all([lambda d=d, f=f: one(d, f) for d, f in todo])
         show(pg, final=True)
-        open(stamp, "w").write(want + "\n")
+        if not keep: open(stamp, "w").write(want + "\n")
         os.remove(man)
         print("fetched", pid, ver, n, "files")
     except Exception as e:
