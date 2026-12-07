@@ -98,7 +98,7 @@ foreach ($p in $doc.packs) {
     $stamp = Join-Path $out '.gs-pack'
     if (-not $KeepExisting -and (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
     try {
-        $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out '.manifest.json' }
+        $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out ".manifest.$PID.json" }
         Fetch "$pre/manifest.json" $man '' $p
         $pad = (Get-Content -Raw $man | ConvertFrom-Json).payload.Replace('-', '+').Replace('_', '/')
         $pad += '=' * ((4 - $pad.Length % 4) % 4)
@@ -130,7 +130,7 @@ function Complete-Pack($ctx) {
         return 1
     }
     Set-Content -NoNewline -Path $ctx.Stamp -Value "$($ctx.Want)`n"
-    if ($ctx.Kind -eq 'store') { Remove-Item -Force $ctx.Man }
+    if ($ctx.Kind -eq 'store') { Remove-Item -Force $ctx.Man -ErrorAction SilentlyContinue }
     Write-Host "fetched $($p.id) $($p.version) $($ctx.Count) files"
     0
 }

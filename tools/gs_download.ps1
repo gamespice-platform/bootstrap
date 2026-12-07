@@ -9,7 +9,15 @@
 Add-Type -AssemblyName System.Net.Http
 $script:GSHttp = $null
 
-function Get-GSStallSeconds { $s = $env:GS_DOWNLOAD_STALL -as [int]; if ($s -gt 0) { $s } else { 60 } }
+# An unset, empty or unparsable variable is the default; PowerShell would read '' (and sometimes $null) as 0, which here
+# means "a progress line on every tick" and floods the console. Only an explicit 0 (or a number) is taken literally.
+function Get-GSEnvNumber([string]$Name, [double]$Default) {
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    $v = [double]0
+    if ([string]::IsNullOrWhiteSpace($raw) -or -not [double]::TryParse($raw.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $Default }
+    $v
+}
+function Get-GSStallSeconds { $s = [int](Get-GSEnvNumber 'GS_DOWNLOAD_STALL' 60); if ($s -gt 0) { $s } else { 60 } }
 
 function Get-GSHttp {
     if (-not $script:GSHttp) {
@@ -28,7 +36,7 @@ function Get-GSHttp {
 }
 
 function New-GSProgress([string]$Name, [long]$Total = -1, [int]$Files = 0) {
-    $every = $env:GS_PROGRESS_SECONDS -as [double]; if ($null -eq $every -or $every -lt 0) { $every = 2.0 }
+    $every = Get-GSEnvNumber 'GS_PROGRESS_SECONDS' 2.0; if ($every -lt 0) { $every = 2.0 }
     @{ Name = $Name; Total = $Total; Done = [long]0; Files = $Files; File = 0; Every = $every
        Watch = [Diagnostics.Stopwatch]::StartNew(); Next = $every; Shown = $false }
 }

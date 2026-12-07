@@ -254,7 +254,8 @@ if (-not (Test-Path $listFile)) {
 function Say  ($n, $m, $c = 'Gray') { Write-Host ("{0,-22} " -f $n) -NoNewline; Write-Host $m -ForegroundColor $c }
 function Ok   ($n, $m)              { Say $n $m 'Green' }
 function Warn ($n, $m)              { Say $n $m 'Yellow' }
-function Err  ($n, $m)              { Say $n $m 'Red'; $script:failed = $true }
+$script:errorLog = New-Object System.Collections.ArrayList
+function Err  ($n, $m)              { Say $n $m 'Red'; $script:failed = $true; [void]$script:errorLog.Add("$n  $m") }
 # Every repository a sync could not bring up to date, with the reason or the fix it
 # applied, listed again at the very end, so one line in 24 parallel jobs' output is not
 # the only trace. Sync-Many's runspaces hand theirs back with their lines.
@@ -538,11 +539,12 @@ function Sync-Many ($items) {
         foreach ($j in @($pending)) {
             if (-not $j.Handle.IsCompleted) { continue }
             $pending.Remove($j)
-            $res = @($j.Ps.EndInvoke($j.Handle))
+            # A job that throws must not take the whole run down with it: record it and go on.
+            $res = @(); try { $res = @($j.Ps.EndInvoke($j.Handle)) } catch { Err $j.Name "sync job failed: $(Get-GSError $_.Exception)"; Note-Stale $j.Name 'sync job failed; run again'; continue }
             if ($j.Ps.HadErrors -and $res.Count -eq 0) { Err $j.Name 'sync job crashed'; Note-Stale $j.Name 'sync job crashed; run again' }
             foreach ($r in $res) {
                 foreach ($l in $r.Lines) {
-                    if ($l[0] -eq 'NOTE') { Note-Https } else { Say $l[0] $l[1] $l[2] }
+                    if ($l[0] -eq 'NOTE') { Note-Https } else { Say $l[0] $l[1] $l[2]; if ($l[2] -eq 'Red') { [void]$script:errorLog.Add("$($l[0])  $($l[1])") } }
                 }
                 if ($r.Failed) { $script:failed = $true }
                 foreach ($s in @($r.Stale)) { if ($s) { [void]$script:stale.Add($s) } }
@@ -1393,7 +1395,7 @@ function Link-Many ($targets) {
         foreach ($j in @($pending)) {
             if (-not $j.Handle.IsCompleted) { continue }
             $pending.Remove($j)
-            $res = @($j.Ps.EndInvoke($j.Handle))
+            $res = @(); try { $res = @($j.Ps.EndInvoke($j.Handle)) } catch { Err $j.Name "link job failed: $(Get-GSError $_.Exception)"; continue }
             if ($res.Count -eq 0 -or $j.Ps.HadErrors) { $crash = @($j.Ps.Streams.Error | Select-Object -First 1); Err $j.Name "link job failed: $crash" }
             foreach ($r in $res) {
                 if (-not $r.PSObject.Properties['Done']) { continue }
@@ -2363,6 +2365,12 @@ if ($script:junctionFailures -gt 0) {
 if ($script:stale.Count -gt 0) {
     Write-Host "not updated ($($script:stale.Count)):" -ForegroundColor Yellow
     foreach ($s in $script:stale) { Write-Host "  $s" -ForegroundColor Yellow }
+    Write-Host ''
+}
+
+if ($script:errorLog.Count -gt 0) {
+    Write-Host "errors ($($script:errorLog.Count)):" -ForegroundColor Red
+    foreach ($e in $script:errorLog) { Write-Host "  $e" -ForegroundColor Red }
     Write-Host ''
 }
 

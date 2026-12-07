@@ -14,6 +14,13 @@ Check 'big downloaded whole' (Same "$T/big1")
 Check 'progress line with name, total, rate, ETA' ($out -match 'big\s+[\d.]+ / 3\.0 MB  [\d.]+ MB/s  ETA ')
 Check 'done line' ($out -match 'done 3\.0 MB in ')
 
+# An unset or empty GS_PROGRESS_SECONDS is the 2 s default (never "every tick"); an explicit 0 stays every tick.
+$env:GS_PROGRESS_SECONDS = ''; Check 'empty progress seconds = 2' ((New-GSProgress 'x').Every -eq 2.0)
+Remove-Item Env:GS_PROGRESS_SECONDS; Check 'unset progress seconds = 2' ((New-GSProgress 'x').Every -eq 2.0)
+$env:GS_PROGRESS_SECONDS = 'junk'; Check 'junk progress seconds = 2' ((New-GSProgress 'x').Every -eq 2.0)
+$env:GS_PROGRESS_SECONDS = '0'; Check 'explicit 0 = every tick' ((New-GSProgress 'x').Every -eq 0)
+$env:GS_DOWNLOAD_STALL = ''; Check 'empty stall = 60' ((Get-GSStallSeconds) -eq 60); Remove-Item Env:GS_DOWNLOAD_STALL
+
 # A 404 throws and leaves no file.
 $e = $null; try { Invoke-GSDownload "$U/nothing" "$T/none" } catch { $e = "$_" }
 Check '404 throws' ($e -match 'HTTP 404')
@@ -45,7 +52,7 @@ Check 'header line' ($out -match 'fetching o/zz-alpha 1\.0\.0: 3 files, 0\.3 MB'
 Check 'file i/n line' ($out -match '(o/zz-alpha|content)\s+file [123]/3  [\d.]+ / 0\.3 MB')
 Check 'hash mismatch retried' ($out -match 'retry .*hash mismatch')
 Check 'files there' ((Get-Content -Raw "$T/repo/.alpha/flaky.txt") -eq 'flaky data' -and (Get-Item "$T/repo/.alpha/a.txt").Length -eq 300000 -and (Test-Path "$T/repo/.alpha/sub/b.txt"))
-Check 'stamped, manifest gone' ((Test-Path "$T/repo/.alpha/.gs-pack") -and -not (Test-Path "$T/repo/.alpha/.manifest.json"))
+Check 'stamped, manifest gone' ((Test-Path "$T/repo/.alpha/.gs-pack") -and -not (Get-ChildItem -Force "$T/repo/.alpha" -Filter '.manifest*.json'))
 Check 'no part left' (-not (Get-ChildItem -Recurse "$T/repo/.alpha" -Filter '*.part'))
 $out2 = & pwsh -NoProfile -NonInteractive -File "$env:H/tools/fetch_lock.ps1" "$T/repo/content.lock.json" -Cdn $U 2>&1 | Out-String
 Check 'second run has it' ($out2 -match 'have o/zz-alpha 1\.0\.0')
