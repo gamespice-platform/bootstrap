@@ -248,3 +248,15 @@ Nobody vendors it, because it is a set of scripts and not an addon. It is how yo
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## Status: work in progress
+
+GameSpice is large and still a big work in progress, in active development. A lot of it works, but it is not ready for general use yet. APIs, addon versions and layouts can change, so expect rough edges and breaking changes. No dates are promised.
+
+It is also a very large codebase: 94 public repositories in this organisation, many addons and many games built on them, and about 16,000 lines of code in this repo. That size is a big part of why things take time to finish and polish.
+
+- Works today: The first thing to run. It clones the projects of the **GameSpice** family (games, addons, maps), links each addon into the projects that use it, and gets you to a running game.
+- Tested: the scripts have their own tests under `tests/`.
+- In use: games in Zee's Games run it on live servers.
+- Not ready: the API is still moving; the latest tag is `v0.1.13` and any tag can still bring breaking changes.
+- Problems and plans: [issue tracker](https://github.com/gamespice-platform/bootstrap/issues).
