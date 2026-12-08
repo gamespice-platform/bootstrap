@@ -99,7 +99,7 @@ foreach ($p in $doc.packs) {
     if ($kind -ne 'pack' -and $p.into -and (Test-Path $out)) { Get-ChildItem -Path $out -Recurse -Filter project.godot -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -Force $_.FullName; Write-Host "removed nested project.godot $($_.FullName)" } }
     if (-not $KeepExisting -and (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
     try {
-        $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out ".manifest.$PID.json" }
+        $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out ".manifest.$([guid]::NewGuid().ToString('N').Substring(0,12)).json" }
         Fetch "$pre/manifest.json" $man '' $p
         $pad = (Get-Content -Raw $man | ConvertFrom-Json).payload.Replace('-', '+').Replace('_', '/')
         $pad += '=' * ((4 - $pad.Length % 4) % 4)

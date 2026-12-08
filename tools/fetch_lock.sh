@@ -316,7 +316,7 @@ def do_pack(p):
         print("have", pid, ver); return 0
     try:
         pre = "%s/%s" % (pid, ver)
-        man = os.path.join(out, ".manifest.json")
+        man = os.path.join(out, ".manifest.%d.%d.json" % (os.getpid(), threading.get_ident()))
         fetch(pre + "/manifest.json", man, mh)
         pad = json.load(open(man))["payload"]; pad += "=" * (-len(pad) % 4)
         files = json.loads(base64.urlsafe_b64decode(pad))["files"]
