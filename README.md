@@ -1,4 +1,4 @@
-The first thing to run. It clones the projects of the [**GameSpice**](https://gamespice.net) family (games, addons, maps), links each addon into the projects that use it, and gets you to a running game. Part of the [GameSpice](https://github.com/gamespice-platform) family.
+The first thing to run: one script that clones the [**GameSpice**](https://gamespice.net) family's games, addons and maps, links each addon into the projects that use it, and gets a fresh machine to a running game. Part of the [GameSpice](https://github.com/gamespice-platform) family.
 
 These are plain shell and PowerShell scripts, MIT licensed and built with Claude Code. The `tests/` folder checks them. The games in [Zee's Games](https://zeesgames.com) run on live servers, and this is the script that gets a fresh machine from nothing to one of them running.
 
@@ -10,7 +10,7 @@ Each GameSpice project is its own Git repository on purpose: an addon is used by
 | [`bootstrap.ps1`](bootstrap.ps1) | Windows |
 | [`projects.tsv`](projects.tsv) | The list of every project and where it is cloned from. |
 
-## Get everything
+## Install / Getting started
 
 The repositories are public, so you need no credentials to clone or pull. The scripts use HTTPS by default. Use `--ssh` (`-Ssh` on Windows) on a machine you push from.
 
@@ -30,6 +30,21 @@ Set-ExecutionPolicy RemoteSigned -Scope CurrentUser   # once, if PowerShell refu
 Everything goes into `./projects` next to the script (gitignored). Run it again at any time to pull updates. Uncommitted work is never overwritten. Set `GS_PROJECTS` (`-Projects` on Windows) to use another folder. The first line printed says where it decided to put things.
 
 A plain run with no selection clones every repository in `projects.tsv`: all games, all map repositories and the optional weapon and monster packs.
+
+## What it does
+
+| Feature | State |
+| --- | --- |
+| Clone every project and pull updates, never overwriting uncommitted work (`bootstrap.sh`, `bootstrap.ps1`) | Works |
+| Select a game or addon by name or wildcard, with its dependencies (`--only`, `--plan`) | Works |
+| Link addons from each project's `.gitignore`, no hard-coded lists | Works |
+| Play a game offline from a fresh clone (`--play`) | Works |
+| Export a release build (`--export`) | Works |
+| Fetch hash-pinned content from the CDN (`tools/fetch_lock.sh`, `fetch_all.sh`) | Works |
+| Make a content signing key so a clone can publish packs (`--content-keys`) | Works |
+| Install fastgmad for the BSP importer (`--tools`) | Works on Linux x86_64; macOS untested |
+| Windows: copy addon folders instead of links | Works, because Godot 4.7 does not register `class_name` scripts through junctions |
+| GPU job queue helpers (`gpu.sh`, `heavy`) | Works, aimed at maintainers |
 
 ## Get only some of it
 
@@ -244,6 +259,11 @@ Run GPU captures and `gpu.sh` as gamedev (`sudo -u gamedev ...`): the `christian
 Zee's Games is a collection of games I made on GameSpice, for demonstration and for fun. They show what the platform can do, and they run on live servers you can join. Anybody can create games on GameSpice, and everything in the family is its own repository and can be used separately from the games.
 
 Nobody vendors it, because it is a set of scripts and not an addon. It is how you get any of the games and the addons they use onto your machine. The whole collection is at [zeesgames.com](https://zeesgames.com).
+
+## Documentation
+
+- [`docs/forgejo-ci.md`](docs/forgejo-ci.md): the internal Forgejo CI on the dev VM.
+- [`docs/rename-keep-markers.md`](docs/rename-keep-markers.md): markers that protect legacy ids from the dot-to-gs rename tool.
 
 ## Status
 
