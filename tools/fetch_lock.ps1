@@ -96,6 +96,7 @@ foreach ($p in $doc.packs) {
     $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(Pin $p $bases[0])"
     $out = if ($kind -eq 'pack') { Join-Path $Packs $pre } else { Join-Path $Root $p.into }
     $stamp = Join-Path $out '.gs-pack'
+    if ($kind -ne 'pack' -and $p.into -and (Test-Path $out)) { Get-ChildItem -Path $out -Recurse -Filter project.godot -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -Force $_.FullName; Write-Host "removed nested project.godot $($_.FullName)" } }
     if (-not $KeepExisting -and (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
     try {
         $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out ".manifest.$PID.json" }
@@ -105,6 +106,7 @@ foreach ($p in $doc.packs) {
         $files = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pad)) | ConvertFrom-Json).files
         $seen = @{}
         $todo = @(foreach ($f in $files) {
+            if ($kind -ne 'pack' -and $p.into -and ($f.path -split '/')[-1] -eq 'project.godot') { continue }
             if ($f.path.StartsWith('/') -or ($f.path -split '/') -contains '..') { throw "unsafe path $($f.path)" }
             $obj = "$pre/objects/$($f.sha256.Substring(0,2))/$($f.sha256)"
             if ($kind -eq 'pack') { $dest = Join-Path $out "objects/$($f.sha256.Substring(0,2))/$($f.sha256)"; if ((Test-Path $dest) -or $seen[$dest]) { continue }; $seen[$dest] = $true }

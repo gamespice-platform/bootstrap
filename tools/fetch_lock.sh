@@ -308,6 +308,10 @@ def do_pack(p):
     if w: print("skip", pid, "(%s)" % w); return 0
     out = os.path.join(root, into); stamp = os.path.join(out, ".gs-pack")
     want = "%s %s %s" % (pid, ver, stamp_sha)
+    if into and os.path.isdir(out):
+        for d, _, fs in os.walk(out):
+            if "project.godot" in fs:
+                os.remove(os.path.join(d, "project.godot")); print("removed nested project.godot", os.path.join(d, "project.godot"))
     if not keep and os.path.exists(stamp) and open(stamp).read().strip() == want:
         print("have", pid, ver); return 0
     try:
@@ -320,6 +324,12 @@ def do_pack(p):
         for f in files:
             rel = f["path"]
             if rel.startswith("/") or ".." in rel.split("/"): raise IOError("unsafe path " + rel)
+            if into and os.path.basename(rel) == "project.godot":
+                # A pack mounted into a subfolder must not carry a project.godot: Godot ignores the whole folder (scan and export).
+                # Skip it, and remove a copy an earlier fetch wrote.
+                try: os.remove(os.path.join(out, rel))
+                except OSError: pass
+                continue
             dest = os.path.join(out, rel)
             if not (os.path.exists(dest) and (keep or os.path.getsize(dest) == f["size"])): todo.append((dest, f))
         total = sum(f["size"] for _, f in todo); n = len(files)
