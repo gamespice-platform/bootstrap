@@ -34,6 +34,30 @@ class Smoke(unittest.TestCase):
         self.assertTrue(ps.FIXISH.search("Solo maps download when picked; web map switch no longer stalls"))
         self.assertFalse(ps.FIXISH.search("Playlot NPC world: all_npcs"))
 
+    def test_tooling_commits_do_not_count(self):
+        self.assertTrue(ps.TOOLING.search("perf_budget: tools/perf_budget.sh links the shared wrapper, stall fixed"))
+        self.assertTrue(ps.TOOLING.search("ratchet: drop baseline entries now fixed"))
+        self.assertFalse(ps.TOOLING.search("Solo maps download when picked; web map switch no longer stalls"))
+
+    def test_state_is_repo_tracked(self):
+        self.assertTrue(os.path.exists(os.path.join(os.path.dirname(__file__), "prod_known_good.json")))
+
+    def test_gate_is_wired(self):
+        import subprocess
+        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "prod_smoke.py"), "gate", "--help"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("--expect", out.stdout)
+
+    def test_gate_red_when_cdn_serves_another_version(self):
+        orig = ps.served
+        ps.served = lambda repo: "0.0.1"
+        try:
+            rc = ps.cmd_gate(ps.argparse.Namespace(id="game-playlot", expect="9.9.9", wait=0, no_browser=True, local=False,
+                                                  root="/nonexistent", state="/nonexistent", fix_days=3, sweep="/nonexistent"))
+        finally:
+            ps.served = orig
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
