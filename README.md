@@ -237,6 +237,7 @@ These are for people working on the family itself.
 | `install-valve-hooks.sh` | See above. |
 | `fetch_all.sh`, `make_fetch_scripts.sh` | See "Fetching content". |
 | `gpu.sh`, `heavy`, `realtime_suites.conf` | Run heavy jobs on the shared GPU and build boxes. The comments in each file explain the options. |
+| `tools/prod_smoke.py`, `tools/prod_incidents.json` | The prod-path smoke: judges the published web build (shell, CDN, content packs in a browser) and fails on any past incident's console signature, a stuck map load, a pack that went backwards, or a fix on main that never shipped. `scan LOG...`, `pins`, `run` (wraps gs-server-deploy's `live_sweep.sh`; the browser runs on the GPU boxes, never the dev VM). Add one registry entry per prod incident; `tools/test_prod_smoke.py` keeps each matching. |
 
 ## The GPU queue
 

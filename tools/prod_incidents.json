@@ -1,0 +1,26 @@
+{
+  "_doc": "Every failure seen in the published web artifact (shell + CDN + content packs, Solo in a browser). A console log of a smoke run that matches any `pattern` (case-insensitive regex) is red. Add one entry per prod incident, with the date, the game and the symptom; never delete one. tools/test_prod_smoke.py proves each entry still matches its `sample`.",
+  "incidents": [
+    {"id": "playlot-packedscene-2026-11", "game": "playlot", "date": "2026-11-10",
+     "symptom": "Toast 'A map's scene path must point at a PackedScene', stuck at 'Loading the map'; start_map fixed ~11-13, picking a followed content-index map from the menu broken again 11-23 (fix 821c135 on main 11-25 was never published; prod stayed on 0.1.38).",
+     "pattern": "must point at a PackedScene",
+     "sample": "12.3 [error] A map's scene path must point at a PackedScene."},
+    {"id": "map-scene-missing", "game": "any", "date": "2026-12-08",
+     "symptom": "GSMapLoader: the map's scene is not in the mounted packs.",
+     "pattern": "map's scene is not there",
+     "sample": "4.0 [error] The map's scene is not there."},
+    {"id": "pack-404", "game": "any", "date": "2026-12-06",
+     "symptom": "A pinned or listed pack answers 404 (playlot-maps lock pinned a version the CDN never had; fc-weapons 1.3.0 vanished).",
+     "pattern": "(pack|manifest|content)[^\\n]*\\b(404|410)\\b|\\b(404|410)\\b[^\\n]*(manifest|/content/)",
+     "sample": "3.1 [error] GET https://content.gamespice.net/content/gamemann/playlot-maps/1.0.4/manifest.json 404"},
+    {"id": "pack-missing", "game": "any", "date": "2026-11-17",
+     "symptom": "The store has no pack holding an addon or map the game needs.",
+     "pattern": "not published in a pack that holds it|pack .{0,80}(is missing|not found)",
+     "sample": "5.0 [warning] fc-weapons: not published in a pack that holds it"},
+    {"id": "script-broken", "game": "any", "date": "2026-11-17",
+     "symptom": "Parse errors and failed scripts in the live build.",
+     "pattern": "Parse Error|Failed to load script|\\[pageerror\\]",
+     "sample": "2.2 [pageerror] RuntimeError: unreachable"}
+  ],
+  "loading": {"stuck": "Loading the map", "loaded": "world built|world drawn|map changed|map loaded|map began|round began|round begun|mountain is ready"}
+}
