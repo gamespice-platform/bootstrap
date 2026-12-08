@@ -4,6 +4,23 @@ sys.path.insert(0, os.path.dirname(__file__))
 import prod_smoke as ps
 
 
+class Release(unittest.TestCase):
+    def test_red_run(self):
+        self.assertEqual(len(ps.judge_release("g", ("v1.0.2", "failure", "completed"), "1.0.2", "1.0.2")), 1)
+
+    def test_tag_ahead_of_pack(self):
+        out = ps.judge_release("g", ("v1.0.2", "success", "completed"), "1.0.2", "1.0.1")
+        self.assertEqual(len(out), 1)
+        self.assertIn("newer than the published pack", out[0])
+
+    def test_pending_and_green_are_quiet(self):
+        self.assertEqual(ps.judge_release("g", ("v1.0.2", None, "in_progress"), "1.0.2", "1.0.2"), [])
+        self.assertEqual(ps.judge_release("g", None, "1.0.2", "1.0.2"), [])
+
+    def test_red_and_behind_both_reported(self):
+        self.assertEqual(len(ps.judge_release("g", ("v1.0.2", "failure", "completed"), "1.0.2", "1.0.1")), 2)
+
+
 class Smoke(unittest.TestCase):
     reg = ps.registry()
 

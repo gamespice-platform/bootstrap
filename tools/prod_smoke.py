@@ -3,6 +3,7 @@
 
     tools/prod_smoke.py scan LOG...                  red on any registry pattern (tools/prod_incidents.json) or a stuck load
     tools/prod_smoke.py pins [--root DIR] [--state FILE] [--fix-days N] [--games a,b] [--update]
+    tools/prod_smoke.py release [--root DIR] [--games a,b] [--no-fetch]     latest Release run red? tag newer than the published pack?
     tools/prod_smoke.py gate --id REPO [--expect VERSION] [--no-browser]      (what every publish script ends with)
     tools/prod_smoke.py run  [--sweep PATH] [--only repo,..] [--out DIR] [--local] [--no-browser]
 
@@ -15,13 +16,17 @@ pins  monotonic + freshness check of what the CDN serves (content.gamespice.net,
               than --fix-days (default 3): a fix that was committed and never shipped (Playlot 0.1.38, 2026-11 to 12).
         SKIP  the CDN is unreachable (exit 0, said clearly), a checkout or tag is missing (noted).
       --update writes the served versions as the new known-good (run only after a green smoke).
+release  per game repo (maps packs have no Release of their own and are skipped):
+        RED  the newest run of the Release workflow is not a success (gh api via GH_CMD, default "sudo -u core gh"; org GH_ORG, default zees-games).
+        RED  the newest v* tag in the checkout is newer than the version latest.json serves (a tag that never reached the CDN).
+        SKIP gh or the CDN unreachable, or no checkout (noted). In-progress runs count as pending, not red.
 run   scripts gs-server-deploy's tools/live_sweep.sh (the real shell + CDN + packs in a browser through gpu.sh, never
       this box), scans every log it wrote, then runs pins. --no-browser: pack audit + pins only.
 The known-good state lives in tools/prod_known_good.json (tracked in gs-bootstrap, override: --state / PROD_SMOKE_STATE),
 so it survives a box rebuild and is shared by every box; --update-state rewrites it and the nightly run commits it.
 Exit 0 green, 1 red, 2 usage. Tests: tools/test_prod_smoke.py.
 """
-import argparse, json, os, re, subprocess, sys, urllib.request, glob
+import argparse, time, json, os, re, subprocess, sys, urllib.request, glob
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ORIGIN = os.environ.get("CONTENT_ORIGIN", "https://content.gamespice.net")
@@ -140,6 +145,67 @@ def cmd_pins(a):
     return 1 if red else 0
 
 
+def latest_tag(root, repo):
+    r = git(root, repo, "tag", "--list", "v*")
+    tags = [t[1:] for t in r.stdout.split() if re.fullmatch(r"v\d+\.\d+\.\d+(\+r\d+)?", t)] if r.returncode == 0 else []
+    return max(tags, key=vkey) if tags else None
+
+
+def latest_release_run(repo, gh=None):
+    """(tag, conclusion, status) of the newest Release workflow run, or None when the repo has none. Raises on a gh failure."""
+    gh = gh or os.environ.get("GH_CMD", "sudo -u core gh").split()
+    org = os.environ.get("GH_ORG", "zees-games")
+    r = subprocess.run(gh + ["api", f"repos/{org}/{repo}/actions/workflows/release.yml/runs?per_page=1", "--jq",
+                             '.workflow_runs[0]|[.head_branch,.conclusion,.status]|@tsv'], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stdout.strip() or r.stderr.strip())
+    f = r.stdout.strip().split("\t")
+    return (f[0], f[1], f[2]) if len(f) == 3 and f[0] else None
+
+
+def judge_release(repo, run, tag, served_v):
+    """Lines of RED findings for one game from its newest run, newest tag and served version (pure, tested)."""
+    out = []
+    if run and run[2] == "completed" and run[1] not in ("success", "skipped"):
+        out.append(f"RED {repo}: latest Release run ({run[0]}) is {run[1] or 'unknown'}")
+    if tag and served_v and vkey(tag) > vkey(served_v):
+        out.append(f"RED {repo}: tag v{tag} is newer than the published pack {served_v}")
+    return out
+
+
+def cmd_release(a):
+    games = [g for g in (a.games.split(",") if a.games else DEFAULT_GAMES) if not g.endswith("-maps")]
+    red = n = 0
+    for g in games:
+        if not getattr(a, "no_fetch", False):
+            git(a.root, g, "fetch", "-q", "--tags", "origin")
+        tag = latest_tag(a.root, g)
+        if tag is None:
+            print(f"note {g}: no v* tag or no checkout in {a.root}"); continue
+        try:
+            for wait in (0, 3, 8, 20):  # the CDN rate-limits a quick sweep (429)
+                time.sleep(wait)
+                try:
+                    served_v = served(g); break
+                except Exception as e:
+                    if getattr(e, "code", None) != 429 or wait == 20:
+                        raise
+        except Exception as e:
+            if getattr(e, "code", None) == 404:
+                served_v = "0"
+            else:
+                print(f"SKIP release: CDN unreachable ({e})"); return 0
+        try:
+            run = latest_release_run(g)
+        except Exception as e:
+            print(f"SKIP release: gh failed ({str(e)[:100]})"); return 0
+        n += 1
+        for line in judge_release(g, run, tag, served_v):
+            print(line); red += 1
+    print(f"prod_smoke release: {n} game(s), {red} red")
+    return 1 if red else 0
+
+
 def cmd_run(a):
     sweep = a.sweep
     if not os.path.exists(sweep):
@@ -187,13 +253,15 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan"); s.add_argument("logs", nargs="+"); s.add_argument("--registry")
-    for name in ("pins", "run"):
+    for name in ("pins", "run", "release"):
         q = sub.add_parser(name)
         q.add_argument("--root", default=os.environ.get("GS_ROOT", os.path.dirname(os.path.dirname(HERE))))
         q.add_argument("--state", default=os.environ.get("PROD_SMOKE_STATE", os.path.join(HERE, "prod_known_good.json")))
         q.add_argument("--fix-days", type=float, default=3)
         q.add_argument("--games", help="comma list of CDN repos to judge in pins (default: all games)")
-        if name == "pins":
+        if name == "release":
+            q.add_argument("--no-fetch", action="store_true")
+        elif name == "pins":
             q.add_argument("--update", action="store_true")
         else:
             q.add_argument("--sweep", default=os.path.join(os.path.dirname(os.path.dirname(HERE)), "gs-server-deploy", "tools", "live_sweep.sh"))
@@ -208,7 +276,7 @@ def main():
     g.add_argument("--fix-days", type=float, default=3)
     g.add_argument("--sweep", default=os.path.join(os.path.dirname(os.path.dirname(HERE)), "gs-server-deploy", "tools", "live_sweep.sh"))
     a = p.parse_args()
-    return {"scan": cmd_scan, "pins": cmd_pins, "run": cmd_run, "gate": cmd_gate}[a.cmd](a)
+    return {"scan": cmd_scan, "pins": cmd_pins, "release": cmd_release, "run": cmd_run, "gate": cmd_gate}[a.cmd](a)
 
 
 if __name__ == "__main__":
