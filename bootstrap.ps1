@@ -1045,8 +1045,8 @@ function Get-AddonLocks ($proj, $src) {
     foreach ($f in 'source.lock.json', 'content.lock.json') {
         $lock = Join-Path $d $f
         if (-not (Test-Path $lock)) { continue }
-        # content.lock.json only matters here when it pins something into an addon folder; a lock that pins none has nothing to fetch.
-        if ($f -eq 'content.lock.json' -and -not (Select-String -Path $lock -Pattern '"into"\s*:\s*"addons/' -Quiet)) { continue }
+        # content.lock.json only matters here when it pins something into an addon folder; a lock that pins none and retires none has nothing to do (a "remove" list must still run, or a retired mount's files stay).
+        if ($f -eq 'content.lock.json' -and -not (Select-String -Path $lock -Pattern '"into"\s*:\s*"addons/|"remove"\s*:' -Quiet)) { continue }
         $global:LASTEXITCODE = 0
         if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' -KeepExisting } else { & $fetcher $lock -KeepExisting }
         if ($LASTEXITCODE -ne 0) {
