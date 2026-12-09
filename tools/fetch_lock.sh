@@ -60,6 +60,12 @@ lock, root, base, skip, only, packs, here, cfg, cdn, listing, jobs, keep = sys.a
 keep = keep == "1"
 skip = {s for s in skip.split(",") if s}; only = {s for s in only.split(",") if s}
 doc = json.load(open(lock))
+# "remove": [paths relative to the root] a previous pin left behind; deleted when present, never outside the root.
+import shutil
+for rel in ([] if listing == "1" else doc.get("remove", [])):
+    t = os.path.realpath(os.path.join(root, rel))
+    if rel and not os.path.isabs(rel) and ".." not in rel.split("/") and t.startswith(os.path.realpath(root) + os.sep) and os.path.lexists(t):
+        shutil.rmtree(t) if os.path.isdir(t) and not os.path.islink(t) else os.remove(t); print("removed retired", rel)
 if doc.get("format") != 1: sys.exit("fetch_lock: unsupported lock format")
 
 def dotenv(path):

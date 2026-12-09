@@ -32,6 +32,11 @@ if ($From -match '^https://') { Initialize-GSCdnTrust $From -Trust:$TrustDevCa }
 if ($From -eq 'none') { Write-Host 'fetch_lock: GS_PACKS_FROM=none, nothing fetched'; exit 0 }
 $doc = Get-Content -Raw $Lock | ConvertFrom-Json
 if ($doc.format -ne 1) { throw 'fetch_lock: unsupported lock format' }
+foreach ($rel in $(if ($List) { @() } else { @($doc.remove) })) {
+    if (-not $rel -or [IO.Path]::IsPathRooted($rel) -or ($rel -split '[\\/]') -contains '..') { continue }
+    $t = Join-Path $Root $rel
+    if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue; Write-Host "removed retired $rel" }
+}
 $repo = Split-Path -Leaf $lockDir
 if ($Packs) { New-Item -ItemType Directory -Force -Path $Packs | Out-Null; $Packs = (Resolve-Path $Packs).Path }
 $bases = if ($From) { @($From) } elseif ($doc.origin) { @($doc.origin) + @($doc.mirrors) } else { @('https://content.gamespice.net/content') }
