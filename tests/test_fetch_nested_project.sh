@@ -11,7 +11,7 @@ import base64, hashlib, json, os, sys
 t = sys.argv[1]; lock = []
 for pid, into in (("o/zz-sub", "sub"), ("o/zz-root", "")):
     files = []; d = os.path.join(t, "cdn", "content", pid, "1.0.0")
-    for rel, data in (("project.godot", b"cfg"), ("a.glb", b"model " + pid.encode())):
+    for rel, data in (("project.godot", b"cfg"), ("s/x.gd", b"extends Node"), ("a.glb", b"model " + pid.encode())):
         sha = hashlib.sha256(data).hexdigest(); os.makedirs(os.path.join(d, "objects", sha[:2]), exist_ok=True)
         open(os.path.join(d, "objects", sha[:2], sha), "wb").write(data); files.append({"path": rel, "sha256": sha, "size": len(data)})
     payload = base64.urlsafe_b64encode(json.dumps({"files": files}).encode()).decode().rstrip("=")
@@ -29,4 +29,8 @@ chk() { if [ "$2" = 0 ]; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 echo cfg > "$T/repo/sub/project.godot"; mkdir -p "$T/repo/sub/deep"; echo cfg > "$T/repo/sub/deep/project.godot"
 "$F" "$L" --root "$T/repo" --cdn http://127.0.0.1:18111 2>&1 | grep -q "removed nested"
 [ ! -e "$T/repo/sub/project.godot" ] && [ ! -e "$T/repo/sub/deep/project.godot" ]; chk "already-fetched copy (stamp present) is removed" $?
+[ ! -e "$T/repo/sub/s/x.gd" ] && [ -f "$T/repo/s/x.gd" ]; chk "subfolder pack: no .gd (root pack keeps its own)" $?
+mkdir -p "$T/repo/sub/s"; echo "extends Node" > "$T/repo/sub/s/x.gd"; rm -f "$T/repo/sub/.gs-pack"
+"$F" "$L" --root "$T/repo" --cdn http://127.0.0.1:18111 >/dev/null 2>&1
+[ ! -e "$T/repo/sub/s/x.gd" ]; chk "an earlier-fetched .gd is removed" $?
 exit $fail

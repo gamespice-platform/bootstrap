@@ -98,7 +98,7 @@ foreach ($p in $doc.packs) {
     if ($kind -eq 'pack' -and -not $Packs) { continue }
     if ($kind -ne 'store' -and $kind -ne 'pack') { continue }
     if ($why) { Write-Host "skip $($p.id) ($why)"; continue }
-    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(Pin $p $bases[0])"
+    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(Pin $p $bases[0])$(if ($kind -ne 'pack' -and $p.into) { ' assets-only' })"
     $out = if ($kind -eq 'pack') { Join-Path $Packs $pre } else { Join-Path $Root $p.into }
     $stamp = Join-Path $out '.gs-pack'
     if ($kind -ne 'pack' -and $p.into -and (Test-Path $out)) { Get-ChildItem -Path $out -Recurse -Filter project.godot -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -Force $_.FullName; Write-Host "removed nested project.godot $($_.FullName)" } }
@@ -111,8 +111,8 @@ foreach ($p in $doc.packs) {
         $files = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pad)) | ConvertFrom-Json).files
         $seen = @{}
         $todo = @(foreach ($f in $files) {
-            if ($kind -ne 'pack' -and $p.into -and ($f.path -split '/')[-1] -eq 'project.godot') { continue }
             if ($f.path.StartsWith('/') -or ($f.path -split '/') -contains '..') { throw "unsafe path $($f.path)" }
+            if ($kind -ne 'pack' -and $p.into -and ((($f.path -split '/')[-1] -eq 'project.godot') -or ($f.path -match '\.(gd|gdextension|cs)$'))) { Remove-Item -LiteralPath (Join-Path $out $f.path) -Force -ErrorAction SilentlyContinue; continue }
             $obj = "$pre/objects/$($f.sha256.Substring(0,2))/$($f.sha256)"
             if ($kind -eq 'pack') { $dest = Join-Path $out "objects/$($f.sha256.Substring(0,2))/$($f.sha256)"; if ((Test-Path $dest) -or $seen[$dest]) { continue }; $seen[$dest] = $true }
             else { $dest = Join-Path $out $f.path; if ((Test-Path $dest) -and ($KeepExisting -or ((Get-Item $dest).Length -eq $f.size))) { continue } }

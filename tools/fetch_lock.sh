@@ -320,7 +320,7 @@ def do_pack(p):
     w = wanted(p)
     if w: print("skip", pid, "(%s)" % w); return 0
     out = os.path.join(root, into); stamp = os.path.join(out, ".gs-pack")
-    want = "%s %s %s" % (pid, ver, stamp_sha)
+    want = "%s %s %s%s" % (pid, ver, stamp_sha, " assets-only" if into else "")   # assets-only: stamps from before the code skip are refetched once
     if into and os.path.isdir(out):
         for d, _, fs in os.walk(out):
             if "project.godot" in fs:
@@ -337,8 +337,9 @@ def do_pack(p):
         for f in files:
             rel = f["path"]
             if rel.startswith("/") or ".." in rel.split("/"): raise IOError("unsafe path " + rel)
-            if into and os.path.basename(rel) == "project.godot":
-                # A pack mounted into a subfolder must not carry a project.godot: Godot ignores the whole folder (scan and export).
+            if into and (os.path.basename(rel) == "project.godot" or rel.endswith((".gd", ".gdextension", ".cs"))):
+                # A pack mounted into a subfolder is assets only. A project.godot makes Godot ignore the whole folder (scan and export);
+                # a script would declare its class_name a second time (the game's own copy is already loaded) and break parsing.
                 # Skip it, and remove a copy an earlier fetch wrote.
                 try: os.remove(os.path.join(out, rel))
                 except OSError: pass
