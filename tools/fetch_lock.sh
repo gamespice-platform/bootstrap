@@ -24,9 +24,11 @@
 #   "manifest_sha256_by_origin": {"https://dev.dotgames.org/content": "<sha>"}, used when that base serves the manifest. A key
 #   naming a renamed host matches its new name too (GS_ORIGIN_ALIASES, default https://dotgames.org=https://content.gamespice.net).
 # GS_CDN_CA=<file> trusts one extra CA (the dev CDN's local CA; curl --cacert equivalent). Windows: fetch_lock.ps1 -TrustDevCa.
+# --insecure (GS_CDN_INSECURE=1, env or gs-bootstrap/.env) skips TLS certificate checks for this fetch (dev CDNs on a private CA you
+#   have not installed). Downloads are still hash-checked against the lock. Prefer GS_CDN_CA; never use this against prod.
 # A token file path in GS_PACKS_TOKEN_FILE (never the token itself) is sent as a bearer.
 set -euo pipefail
-LOCK="${1:?usage: fetch_lock.sh <content.lock.json> [--root DIR] [--from BASE|--cdn URL] [--cfg DIR] [--skip IDs] [--only IDs] [--packs DIR] [--jobs N] [--list]}"; shift
+LOCK="${1:?usage: fetch_lock.sh <content.lock.json> [--root DIR] [--from BASE|--cdn URL] [--cfg DIR] [--skip IDs] [--only IDs] [--packs DIR] [--jobs N] [--insecure] [--list]}"; shift
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; CFG=""; CDN="${GS_CDN_URL:-}"; LIST=0
 [ -f "$LOCK" ] || { echo "fetch_lock: no $LOCK, nothing pinned"; exit 0; }
 ROOT="$(cd "$(dirname "$LOCK")" && pwd)"
@@ -41,6 +43,7 @@ while [ $# -gt 0 ]; do
         --cfg) CFG="${2:?}"; shift 2 ;;
         --list) LIST=1; shift ;;
         --keep-existing) KEEP=1; shift ;;
+        --insecure) export GS_CDN_INSECURE=1; shift ;;
         --jobs) JOBS="${2:?}"; shift 2 ;;
         --only) ONLY="$ONLY,${2:?}"; shift 2 ;;
         *) echo "fetch_lock: unknown argument $1" >&2; exit 2 ;;
@@ -145,7 +148,11 @@ if tf: tok = open(tf).read().strip()
 # https://x-tmc-storez/tmc-local-ca.crt), added to the system roots for this fetch only. Unset: the system roots, as before.
 _ca = os.environ.get("GS_CDN_CA") or env.get("GS_CDN_CA", "")
 TLS = None
-if _ca:
+_insecure = (os.environ.get("GS_CDN_INSECURE") or env.get("GS_CDN_INSECURE", "")).lower() in ("1", "true", "yes")
+if _insecure:
+    TLS = ssl.create_default_context(); TLS.check_hostname = False; TLS.verify_mode = ssl.CERT_NONE
+    print("fetch_lock: --insecure, TLS certificates are NOT verified (hashes still are)", flush=True)
+elif _ca:
     if not os.path.isfile(_ca): sys.exit("fetch_lock: GS_CDN_CA %s is not a file" % _ca)
     TLS = ssl.create_default_context(); TLS.load_verify_locations(cafile=_ca)
 
