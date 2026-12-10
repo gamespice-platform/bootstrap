@@ -20,7 +20,11 @@
     {"id": "script-broken", "game": "any", "date": "2026-11-17",
      "symptom": "Parse errors and failed scripts in the live build.",
      "pattern": "Parse Error|Failed to load script|\\[pageerror\\]",
-     "sample": "2.2 [pageerror] RuntimeError: unreachable"}
+     "sample": "2.2 [pageerror] RuntimeError: unreachable"},
+    {"id": "airdrift-class-name-parse-2026-12", "game": "game-airdrift", "date": "2026-12-08",
+     "symptom": "Live game-airdrift 0.1.46 failed to parse: class_name AirdriftMapErrorCover is not registered in a mounted pack (fix 0a9deea in tag v0.1.47; v0.1.47 Release was red on server-compat, so 0.1.46 stayed live).",
+     "pattern": "Could not resolve class|Identifier \"?\\w+\"? not declared in the current scope|AirdriftMapErrorCover",
+     "sample": "6.1 [error] Parse Error: Identifier \"AirdriftMapErrorCover\" not declared in the current scope."}
   ],
   "loading": {"stuck": "Loading the map", "loaded": "world built|world drawn|map changed|map loaded|map began|round began|round begun|mountain is ready"}
 }
