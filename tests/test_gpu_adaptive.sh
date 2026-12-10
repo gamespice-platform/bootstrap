@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# gpu.sh adaptive admission (2026-12-10, nightly gpu-adaptive-admission-1): adapt_check's math on fake samples (headroom,
+# CPU % over load1, the GPU stop, the ramp of recent starts, hysteresis, no sample = static), adapt_mode's switch,
+# REMOTE_SUITE in modes 1 / log / 0 with held suite locks standing in for running jobs, and util_sample.sh's row.
+# Runs in a scratch $HOME; no boxes needed.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+home=$(mktemp -d); mkdir -p "$home/gpu"
+fail=0 holders=()
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=$((fail + 1)); }
+expect() { # <name> <want prefix> <got>
+	if [[ $3 == "$2"* ]]; then ok "$1 [$3]"; else bad "$1: want [$2...] got [$3]"; fi; }
+guard=$home/guard.sh
+sed -n "/^read -r -d '' GUARD_FN <<'EOF'/,/^EOF\$/p" "$here/tools/gpu.sh" | sed '1d;$d' > "$guard"
+# adapt_check in the scratch home with fake samples: GPU_FAKE_* and GPU_FAKE_NOW=1000.
+ac() { HOME=$home GPU_FAKE_NOW=1000 bash -c ". '$guard'; adapt_check \"\$@\"" _ "$@"; }
+
+# 12 threads, hi 85% = 10.2, lo 70% = 8.4.
+export GPU_FAKE_THREADS=12 GPU_FAKE_CPU=- GPU_FAKE_GPU=-
+expect "headroom admits" "admit 2.0 10.2 12 headroom" "$(GPU_FAKE_LOAD=2 ac 1 1)"
+expect "cost counts" "refuse 9.5 10.2" "$(GPU_FAKE_LOAD=9.5 ac 1 1)"
+[ -e "$home/gpu/adapt.1.closed" ] && ok "a refusal closes the box" || bad "no adapt.1.closed after a refusal"
+expect "closed: under hi but over lo refuses" "refuse 8.0 8.4 12 closed" "$(GPU_FAKE_LOAD=8 ac 1 1)"
+expect "closed: under lo reopens" "admit 7.0 8.4 12 reopened" "$(GPU_FAKE_LOAD=7 ac 1 1)"
+[ -e "$home/gpu/adapt.1.closed" ] && bad "still closed after reopening" || ok "reopened clears the state"
+expect "log mode keeps its own state" "admit" "$(GPU_FAKE_LOAD=8 ac 1 log)"
+[ -e "$home/gpu/adapt.1.closed" ] && bad "log mode moved the live state" || ok "log mode left the live state alone"
+expect "cpu % over load1" "refuse 9.6 10.2" "$(GPU_FAKE_LOAD=1 GPU_FAKE_CPU=80 ac 1 1)"
+rm -f "$home/gpu/adapt.1.closed"
+expect "busy GPU stops starts" "refuse 1.0 10.2 12 gpu=96%" "$(GPU_FAKE_LOAD=1 GPU_FAKE_GPU=96 ac 1 1)"
+rm -f "$home/gpu/adapt.1.closed"
+printf '%s\n' 990 980 970 960 950 > "$home/gpu/adapt.starts"     # 5 starts in the last 90 s
+expect "ramp: recent starts count" "admit 7.0 10.2" "$(GPU_FAKE_LOAD=2 ac 1 1)"
+printf '%s\n' 995 994 993 992 900 > "$home/gpu/adapt.starts"     # 900 is older than 90 s: 4 count
+expect "ramp: old starts do not" "admit 6.0 10.2" "$(GPU_FAKE_LOAD=2 ac 1 1)"
+printf '%s\n' 999 999 999 999 999 999 999 999 999 > "$home/gpu/adapt.starts"
+expect "ramp: a burst fills the box" "refuse 11.0" "$(GPU_FAKE_LOAD=2 ac 1 1)"
+rm -f "$home/gpu/adapt.starts" "$home/gpu/adapt.1.closed"
+expect "heavier cost" "refuse 8.0 10.2" "$(GPU_FAKE_LOAD=8 ac 3 1)"
+rm -f "$home/gpu/adapt.1.closed"
+got=$(GPU_FAKE_LOAD=oops ac 1 1); rc=$?
+[[ $rc == 1 && $got == "static "* ]] && ok "no sample = static (rc 1) [$got]" || bad "no sample: rc=$rc [$got]"
+# The util.tsv row stands in for CPU/GPU when no fake is given: fresh rows count, stale ones do not.
+unset GPU_FAKE_CPU GPU_FAKE_GPU
+printf '950\tbox\t12\t1.0\t90\t31.0\t20.0\t10\t900\t8192\t3\t0\n' > "$home/gpu/util.tsv"
+expect "fresh util.tsv cpu %" "refuse 10.8 10.2" "$(GPU_FAKE_LOAD=1 ac 1 1)"
+rm -f "$home/gpu/adapt.1.closed"
+printf '700\tbox\t12\t1.0\t90\t31.0\t20.0\t10\t900\t8192\t3\t0\n' > "$home/gpu/util.tsv"
+expect "stale util.tsv ignored" "admit 1.0 10.2" "$(GPU_FAKE_LOAD=1 ac 1 1)"
+rm -f "$home/gpu/util.tsv"
+export GPU_FAKE_CPU=- GPU_FAKE_GPU=-
+expect "adapt_room" "8" "$(HOME=$home GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
+
+# adapt_mode: GPU_ADAPTIVE wins, then $HEAVY_DIR/gpu-adaptive, default log.
+modefn=$home/mode.sh
+sed -n '/^adapt_mode() {/,/^}/p' "$here/tools/gpu.sh" > "$modefn"
+am() { bash -c ". '$modefn'; adapt_mode"; }
+hd=$home/heavy; mkdir -p "$hd"
+expect "mode default" "log" "$(HEAVY_DIR=$hd am)"
+echo 1 > "$hd/gpu-adaptive"; expect "mode file 1" "1" "$(HEAVY_DIR=$hd am)"
+expect "env kill switch beats the file" "0" "$(HEAVY_DIR=$hd GPU_ADAPTIVE=0 am)"
+echo off > "$hd/gpu-adaptive"; expect "mode file off" "0" "$(HEAVY_DIR=$hd am)"
+
+# REMOTE_SUITE up to the workspace pick, with the real GUARD_FN and stubs for the person/fair parts.
+snip=$home/snip.sh
+{ cat "$guard"; echo 'person_here() { return 1; }; fair_mark() { :; }; fair_clear() { :; }'
+  sed -n "/^read -r -d '' REMOTE_SUITE <<'EOF'/,/^EOF\$/p" "$here/tools/gpu.sh" | sed '1d;$d' | sed '/^wsid=$/,$d'
+  echo 'echo "START slot=$slot"'; } > "$snip"
+hold() { ( exec 3>>"$home/gpu/$1"; flock 3; exec sleep 300 ) & holders+=($!); sleep 0.2; }
+release() { kill "${holders[@]}" 2>/dev/null; wait "${holders[@]}" 2>/dev/null; holders=(); }
+trap 'release; rm -rf "$home"' EXIT
+run() { # <mode> <load> : 2 static slots, ceiling 4, rt_busy 30
+	HOME=$home GPU_MIN_DISK_GB=0 GPU_FAKE_NOW=2000 GPU_ADAPT_MODE=$1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=$2 \
+		bash "$snip" proj 2 1 6 me 0 600 game 0 4 0 2 30 true 2>&1; }
+hold suite.1.lock; hold suite.2.lock
+expect "mode 1: past the static count on headroom" "START slot=3" "$(run 1 1)"
+[ "$(wc -l < "$home/gpu/adapt.starts" 2>/dev/null)" = 1 ] && ok "mode 1 counts the start" || bad "mode 1 did not record the start"
+rm -f "$home/gpu/adapt.starts"
+expect "mode 1: no headroom" "BUSY adaptive: 2 jobs run here, load refuse" "$(run 1 11)"
+rm -f "$home/gpu/adapt.1.closed"
+expect "mode 1: no sample keeps the static count" "BUSY all 2 suite slots (no load sample" "$(run 1 bad)"
+hold suite.3.lock; hold suite.4.lock
+expect "mode 1: the ceiling holds" "BUSY all 4 suite slots" "$(run 1 0)"
+release; hold suite.1.lock; hold suite.2.lock
+rm -f "$home/gpu/admit.tsv"
+expect "log mode: the static count decides" "BUSY all 2 suite slots" "$(run log 1)"
+row=$(cut -f2- "$home/gpu/admit.tsv" 2>/dev/null)
+[[ $row == $'log\tfull\tadmit '*$'\t2\tproj' ]] && ok "log mode records what adaptive would do [${row//$'\t'/|}]" || bad "log row [${row//$'\t'/|}]"
+rm -f "$home/gpu/admit.tsv"
+expect "mode 0: static" "BUSY all 2 suite slots" "$(run 0 1)"
+[ -e "$home/gpu/admit.tsv" ] && bad "mode 0 wrote admit.tsv" || ok "mode 0 writes nothing"
+release
+hold rt.1.lock
+expect "mode 1: the real-time cap still holds" "BUSY 1 real-time" "$(HOME=$home GPU_MIN_DISK_GB=0 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=0 bash "$snip" proj 2 1 6 me 0 600 game 0 4 1 1 30 true 2>&1)"
+release
+
+# util_sample.sh: two runs, the second has a CPU %; 12 tab-separated fields.
+UTIL_DIR=$home/u bash "$here/tools/util_sample.sh"; UTIL_DIR=$home/u bash "$here/tools/util_sample.sh"
+last=$(tail -n 1 "$home/u/util.tsv")
+nf=$(awk -F'\t' '{print NF}' <<<"$last"); cpu=$(cut -f5 <<<"$last")
+[[ $nf == 12 && $cpu =~ ^[0-9]+$ && $(wc -l < "$home/u/util.tsv") == 2 ]] && ok "util_sample row [${last//$'\t'/|}]" || bad "util_sample row nf=$nf cpu=$cpu [$last]"
+UTIL_DIR=$home/u UTIL_MAX_ROWS=2 bash "$here/tools/util_sample.sh"
+[[ -s $home/u/util.tsv.1 && ! -e $home/u/util.tsv ]] && ok "util.tsv rolls over" || bad "util.tsv did not roll"
+
+[[ $fail == 0 ]] && echo "all passed" || { echo "$fail failed"; exit 1; }

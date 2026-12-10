@@ -77,7 +77,12 @@
 #                                            orphaned jobs (tools/gpu_queue.sh); `status` prints the summary first. While a capture waits for
 #                                            a GPU box, `offer` keeps suites on the CPU boxes (GPU_SHOT_PRIORITY=0 turns that off).
 #                                            Run as gamedev: christian has no ~/.ssh/gpu-laptop, and only gamedev sees every agent's jobs.
-#   ./gpu.sh capacity                        free suite slots, free GB and the running jobs on each box (heavy --status)
+#   ./gpu.sh capacity                        free suite slots, free GB, cpu/load/gpu/vram and the running jobs on each box
+#                                            (heavy --status), under the admission mode line
+#   ./gpu.sh util-install [box...]           util_sample.sh on the boxes: one utilisation row a minute in ~/gpu/util.tsv
+#   ./gpu.sh util-summary [hours]            per box: CPU/load/GPU avg and p95, RAM free, suites, and how often adaptive
+#                                            admission disagreed with the static count (default the last 24 h)
+#                                            Admission mode: GPU_ADAPTIVE=0|log|1 or $HEAVY_DIR/gpu-adaptive (adapt_mode)
 #   ./gpu.sh route <command...>              heavy's hook before it queues anything: shots go to a GPU first; suites too
 #                                            when HEAVY_PREFER_OFFLOAD=1 or /var/tmp/heavy/prefer-offload is fresh (the
 #                                            nightly runner sets both); `timeout N` / `env K=V` wrappers are looked through
@@ -165,26 +170,42 @@ die() { echo "gpu.sh: $*" >&2; exit 2; }
 # RSS. So slots are bound by threads (staging02 12, the laptop 16 shared with its owner) and, on the laptop, by
 # memory: with ~6-7 GB available the reserve (4) + SUITE_MIN_GB (2) lets 1-2 suites in at a time and the owner
 # kept >= 4 GB (lowest sample 4 GB, 6 GB during the run). ph's 20 x ~1.1 GB is far inside its ~60 GB free.
+# 2026-12-10 (gpu-adaptive-admission-1): staging02 8 -> 12 slots. Measured with 8/8 taken: load 1.6 on 12 threads, GPU
+# 22%, 24 GB free; a suite is 0.3-1.1 cores. SUITE_CEIL (GPU_SUITE_CEIL) is the hard ceiling adaptive mode may reach.
 # RT_MAX / RT_BUSY (2026-11-13): real-time suites (REALTIME_SUITES) failed on staging02 only when all 8 slots were busy
 # (runner stalls of 90-165 ms): a box runs at most RT_MAX of them at once, starts one only while fewer than RT_BUSY
 # jobs run there, and while one runs it takes no other job past RT_BUSY. GPU_RT_MAX / GPU_RT_BUSY override.
+# Adaptive admission mode (2026-12-10, nightly gpu-adaptive-admission-1; the math is adapt_check in GUARD_FN):
+#   0    the static SUITE_SLOTS count alone (the kill switch)
+#   log  (default) the static count decides; each box writes what adaptive would have done to ~/gpu/admit.tsv
+#   1    slots up to SUITE_CEIL, and live CPU/GPU headroom decides; SUITE_SLOTS is then only the fallback when the box
+#        cannot be sampled. Memory reserve, the desktop guard and RT_MAX/RT_BUSY apply in every mode.
+# GPU_ADAPTIVE wins; else the first word of $HEAVY_DIR/gpu-adaptive (one switch for every heavy on dev02).
+adapt_mode() {
+	local m=${GPU_ADAPTIVE:-}
+	[[ -n $m ]] || read -r m _ 2>/dev/null < "${HEAVY_DIR:-/var/tmp/heavy}/gpu-adaptive"
+	case ${m:-log} in 0|off) echo 0 ;; 1|on) echo 1 ;; *) echo log ;; esac
+}
 set_box() {
 	BOX=$1
 	case $BOX in
 		staging)   HOST=gamedev@staging.deacon.internal;   BOX_DESC="the laptop (staging)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_CEIL=${GPU_SUITE_CEIL:-12} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-4} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-2} RT_MAX=${GPU_RT_MAX:-1} RT_BUSY=${GPU_RT_BUSY:-3} ;;
 		staging02) HOST=gamedev@staging02.deacon.internal; BOX_DESC="the desktop (staging02)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-8} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=1
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-12} SUITE_CEIL=${GPU_SUITE_CEIL:-16} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=1
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-3} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-4} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-5} ;;
 		# ph-tmc-dev (2026-11-07): a build/test VM, no GPU, 40 vCPUs, 112 GB, 320 GB disk. Suites and python jobs only (it is in
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-8} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30} ;;
 		*) die "unknown GPU_BOX '$BOX' (staging, staging02 or ph)" ;;
 	esac
 	HOST=${GPU_HOST:-$HOST}
+	ADAPT=$(adapt_mode)
+	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
+	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=${GPU_ADAPT_COST:-1} GPU_ADAPT_HI=${GPU_ADAPT_HI:-85} GPU_ADAPT_LO=${GPU_ADAPT_LO:-70} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-90} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95}"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
 }
@@ -718,7 +739,7 @@ busy=0; sc=0
 for n in $(seq 1 "$1"); do exec {f}>>"suite.$n.lock"; flock -n "$f" || busy=$((busy+1)); exec {f}>&-; done
 exec 9>>.lock; flock -n -s 9 || sc=$((sc+1000))
 flock -n .gate true || sc=$((sc+100))
-echo "$((sc+busy)) $busy"') _ $SUITE_SLOTS" 2>/dev/null
+echo "$((sc+busy)) $busy"') _ $SCAN_SLOTS" 2>/dev/null
 }
 
 # Picks the box an exclusive job (run, exec, browser-shot) queues on: GPU_BOX if set, else the
@@ -953,6 +974,80 @@ for e in os.scandir(d):
 			except FileNotFoundError: pass
 print(gone)
 PY
+}
+# Adaptive admission (2026-12-10, nightly gpu-adaptive-admission-1). A suite is ~0.3-1.1 cores and ~1.1 GB, so a
+# fixed slot count left staging02 at 0/8 free with load 1.6 on 12 threads. adapt_check decides from live headroom:
+#   used  = max(load1, cpu_pct x threads / 100) + cost x starts in the last GPU_ADAPT_RAMP_S (90 s: load1 lags a start)
+#   limit = threads x GPU_ADAPT_HI % (85), or GPU_ADAPT_LO % (70) while closed (hysteresis: a refusal closes the box,
+#           an admission under the low mark opens it again), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
+#   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
+# cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1
+# alone. It prints "<admit|refuse|static> <used> <limit> <threads> <reason>"; it returns 1 (static decides) when the box
+# cannot be sampled. <mode> (1 or log) names the hysteresis state file, so log mode never moves the live one.
+# GPU_FAKE_THREADS/LOAD/CPU/GPU/NOW stand in for the box in tests.
+adapt_sample() {
+	local thr load cpu=- gpu=- row t c g now
+	thr=${GPU_FAKE_THREADS:-$(nproc 2>/dev/null)}
+	load=${GPU_FAKE_LOAD:-$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)}
+	[[ $thr =~ ^[0-9]+$ && $thr -gt 0 && $load =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+	if [ -n "${GPU_FAKE_CPU+x}" ]; then cpu=$GPU_FAKE_CPU gpu=${GPU_FAKE_GPU:--}
+	else
+		row=$(tail -n 1 ~/gpu/util.tsv 2>/dev/null); now=${GPU_FAKE_NOW:-$(date +%s)}
+		if [ -n "$row" ]; then
+			read -r t _ _ _ c _ _ g _ <<<"$row"
+			[[ $t =~ ^[0-9]+$ ]] && (( now - t < 180 )) && { [[ $c =~ ^[0-9]+$ ]] && cpu=$c; [[ $g =~ ^[0-9]+$ ]] && gpu=$g; }
+		fi
+	fi
+	echo "$thr $load $cpu $gpu"
+}
+adapt_check() { # <cost> <mode 1|log>
+	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu now recent closed=0 st v
+	s=$(adapt_sample) || { echo "static - - - no-sample"; return 1; }
+	read -r thr load cpu gpu <<<"$s"
+	now=${GPU_FAKE_NOW:-$(date +%s)}
+	st=~/gpu/adapt.$mode.closed
+	[ -e "$st" ] && closed=1
+	recent=$(awk -v n="$now" -v r="${GPU_ADAPT_RAMP_S:-90}" '$1 > n - r' ~/gpu/adapt.starts 2>/dev/null | wc -l)
+	v=$(awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v cost="$cost" -v recent="$recent" -v closed="$closed" \
+		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-70}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" 'BEGIN {
+		used = ld + 0; if (cpu != "-" && cpu * thr / 100 > used) used = cpu * thr / 100
+		used += cost * recent; lim = thr * (closed ? lo : hi) / 100
+		if (gpu != "-" && gpu + 0 >= gmax) { printf "refuse %.1f %.1f %d gpu=%s%%", used, lim, thr, gpu; exit }
+		if (used + cost <= lim) printf "admit %.1f %.1f %d %s", used, lim, thr, (closed ? "reopened" : "headroom")
+		else printf "refuse %.1f %.1f %d %s", used, lim, thr, (closed ? "closed" : "cpu") }')
+	case $v in refuse*) : > "$st" 2>/dev/null ;; admit*) rm -f "$st" ;; *) echo "static - - - no-verdict"; return 1 ;; esac
+	echo "$v"
+}
+# adapt_room <cost>: how many more jobs the CPU headroom takes now (no state change; capacity and status use it).
+adapt_room() {
+	local s thr load cpu gpu
+	s=$(adapt_sample) || return 1
+	read -r thr load cpu gpu <<<"$s"
+	awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v cost="${1:-1}" -v hi="${GPU_ADAPT_HI:-85}" 'BEGIN {
+		used = ld + 0; if (cpu != "-" && cpu * thr / 100 > used) used = cpu * thr / 100
+		r = int((thr * hi / 100 - used) / cost); print (r > 0 ? r : 0) }'
+}
+# adapt_started: a job starts now (the ramp term above); the file keeps its last 200 starts.
+adapt_started() {
+	local f=~/gpu/adapt.starts
+	echo "${GPU_FAKE_NOW:-$(date +%s)}" >> "$f"
+	[ "$(wc -l < "$f")" -le 400 ] || { tail -n 200 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"; }
+}
+# adapt_log <static verdict> <adaptive verdict> <busy> <project>: one row in ~/gpu/admit.tsv (rolled at 20000 rows), the
+# record log mode is for: what the static count did beside what adaptive would have done.
+adapt_log() {
+	local f=~/gpu/admit.tsv
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${GPU_FAKE_NOW:-$(date +%s)}" "${GPU_ADAPT_MODE:-0}" "$1" "$2" "$3" "$4" >> "$f" 2>/dev/null
+	[ "$(wc -l < "$f" 2>/dev/null || echo 0)" -le 20000 ] || mv -f "$f" "$f.1"
+}
+# util_now: "cpu=<%>,load=<l>/<threads>,gpu=<%>,vram=<used>/<total>M" from the newest util.tsv row (live load if none).
+util_now() {
+	local row t thr l c g vu vt
+	row=$(tail -n 1 ~/gpu/util.tsv 2>/dev/null)
+	if [ -n "$row" ]; then read -r t _ thr l c _ _ g vu vt _ <<<"$row"
+		(( $(date +%s) - ${t:-0} < 180 )) && { echo "cpu=${c}%,load=$l/$thr,gpu=${g}%,vram=$vu/${vt}M"; return; }
+	fi
+	echo "cpu=-,load=$(cut -d' ' -f1 /proc/loadavg)/$(nproc),gpu=-,vram=-"
 }
 EOF
 
@@ -1343,17 +1438,34 @@ fair_mark suite "$who"
 flock -n .gate true || { echo "BUSY a GPU job is running or waiting"; exit 0; }
 exec 9>>.lock
 flock -n -s 9 || { echo "BUSY a GPU job is running"; exit 0; }
+# Adaptive admission (GUARD_FN adapt_check; GPU_ADAPT_MODE from offer_on): 0 = the static slot count alone; log = the static
+# count decides and ~/gpu/admit.tsv records what adaptive would have done; 1 = slots up to GPU_ADAPT_CEIL and the live
+# headroom decides (a box it cannot sample falls back to the static count).
+adapt=${GPU_ADAPT_MODE:-0} ceil=${GPU_ADAPT_CEIL:-$slots} cost=${GPU_ADAPT_COST:-1} scan=$slots
+[ "$adapt" = 1 ] && [ "$ceil" -gt "$slots" ] && scan=$ceil
 slot=
-for n in $(seq 1 "$slots"); do
+for n in $(seq 1 "$scan"); do
 	exec {f}>>"suite.$n.lock"
 	if flock -n "$f"; then slot=$n; break; fi
 	exec {f}>&-
 done
-[ -n "$slot" ] || { echo "BUSY all $slots suite slots"; exit 0; }
+if [ -z "$slot" ]; then
+	[ "$adapt" = log ] && adapt_log full "$(adapt_check "$cost" log)" "$scan" "$project"
+	echo "BUSY all $scan suite slots"; exit 0
+fi
 # Real-time suites (rt=1, REALTIME_SUITES on dev02): at most rt_max at once (rt.N.lock on fd 6, held like the slot), and
 # only while fewer than rt_busy other jobs run here; while one runs, other jobs stop at rt_busy too (a full box stalled
 # the real-time runner 90-165 ms, 2026-11-13).
-busy=0; for n in $(seq 1 "$slots"); do [ "$n" = "$slot" ] && continue; exec {g}>>"suite.$n.lock"; flock -n "$g" || busy=$((busy+1)); exec {g}>&-; done
+busy=0; for n in $(seq 1 "$scan"); do [ "$n" = "$slot" ] && continue; exec {g}>>"suite.$n.lock"; flock -n "$g" || busy=$((busy+1)); exec {g}>&-; done
+# The check and the start it counts are one step under adapt.lock: a shard's burst of offers sees each other's starts.
+if [ "$adapt" = 1 ]; then
+	exec 5>>adapt.lock; flock -w 20 5
+	if av=$(adapt_check "$cost" 1); then
+		case $av in refuse*) exec 5>&-; adapt_log - "$av" "$busy" "$project"; echo "BUSY adaptive: $busy jobs run here, load $av"; exit 0 ;; esac
+		adapt_started
+	elif [ "$slot" -gt "$slots" ]; then exec 5>&-; echo "BUSY all $slots suite slots (no load sample: the static count holds)"; exit 0; fi
+	exec 5>&-
+fi
 exec 6>/dev/null
 if [ "$rt" = 1 ]; then
 	got=
@@ -1387,6 +1499,7 @@ exec /usr/bin/git "$@"
 SHIM
 chmod +x suite/.shim/git
 fair_clear suite "$who"
+[ "$adapt" = log ] && { adapt_log admit "$(adapt_check "$cost" log)" "$busy" "$project"; adapt_started; }
 echo "OK $wsid"
 read -r go mode sibs || exit 0
 [ "$go" = go ] || exit 0
@@ -1639,12 +1752,14 @@ fi
 echo "__GPU_SUITE_RC=$rc"
 EOF
 
-# What the current box (set_box) can take right now, as one line: "<free> <total> <free GB> <state>".
+# What the current box (set_box) can take right now, as one line: "<free> <total> <free GB> <state> <util>" (util: one
+# token from util_now, cpu/load/gpu/vram; callers that read four fields must name a fifth). state cpu = adaptive mode
+# and no CPU headroom.
 # state is ok, mem (free slots but not the memory beyond the reserve), gpu (an exclusive GPU job holds it), gate (one is waiting), person (the desktop
 # guard), or full. Used to send a job to the box with the most room, and by `capacity`/`status`.
 box_capacity() {
 	"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
-slots=$1 guard=$2 reserve=$3 need=$4; free=0; state=ok
+slots=$1 guard=$2 reserve=$3 need=$4 adapt=$5 cost=$6; free=0; state=ok
 # 2026-12-05: a dead disk under ~/gpu (PH sdb I/O errors) made every lock open fail, which read as state gpu, 0/64
 # slots and blank running lines. A failing write probe is state io: the box is out, not busy.
 : >> .lock 2>/dev/null || { echo "0 $slots 0 io"; exit 0; }
@@ -1653,12 +1768,16 @@ avail=$(awk '"'"'/MemAvailable/ {print int($2/1048576)}'"'"' /proc/meminfo)
 # Free slots the memory beyond the reserve can also feed (a suite needs ~need GB to start).
 room=$(( (avail - reserve) / need )); [ "$room" -ge 0 ] || room=0
 [ "$free" -le "$room" ] || { free=$room; [ "$free" = 0 ] && state=mem; }
+# Adaptive mode: the slots up to the ceiling that the CPU headroom can also feed (adapt_room; no sample = slots alone).
+if [ "$adapt" = 1 ] && [ "$state" = ok ] && cpu_room=$(adapt_room "$cost") && [ "$free" -gt "$cpu_room" ]; then
+	free=$cpu_room; [ "$free" = 0 ] && state=cpu
+fi
 exec 9>>.lock; flock -n -s 9 || state=gpu
 [ $state = ok ] && ! flock -n .gate true && state=gate
 [ $state = ok ] && [ "$guard" = 1 ] && person_here && state=person
 [ $state = ok ] && [ "$free" = 0 ] && state=full
 [ $state = ok ] || free=0
-echo "$free $slots $avail $state"') _ $SUITE_SLOTS $DESKTOP_GUARD $SUITE_RESERVE_GB $SUITE_MIN_GB" 2>/dev/null || echo "0 0 0 down"
+echo "$free $slots $avail $state $(util_now)"') _ $SCAN_SLOTS $DESKTOP_GUARD $SUITE_RESERVE_GB $SUITE_MIN_GB $ADAPT ${GPU_ADAPT_COST:-1}" 2>/dev/null || echo "0 0 0 down"
 }
 
 # Makes ws/<project>/<project> on a box before the first copy, and for a worktree whose
@@ -1883,7 +2002,7 @@ offer_on() {
 	who="$(whoami)@$(hostname -s) since $(date +%H:%M:%S): $project: $*"
 	local need_gb; need_gb=$(learned_need_gb "$*")
 	trap '' PIPE  # a box that vanishes mid-handshake is a 75, not a SIGPIPE death
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
@@ -2653,12 +2772,52 @@ case "${1:-}" in
 				crontab -l | grep -F "gpu/janitor.sh"' < "$jsrc" || echo "  (unreachable)"
 		done
 		;;
-	capacity)
-		# One line per box: the slots heavy can still hand it. heavy --status prints this.
+	util-install)
+		# util_sample.sh on each box, every minute (~/gpu/util.tsv); same install as janitor-install.
+		shift
+		usrc=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/util_sample.sh
+		[ -r "$usrc" ] || die "util_sample.sh not found next to gpu.sh"
+		for b in ${*:-${GPU_SUITE_BOXES:-ph staging02 staging}}; do
+			set_box "$b"
+			echo "== $BOX"
+			"${SSHQ[@]}" 'mkdir -p ~/gpu && cat > ~/gpu/util_sample.sh.new && chmod +x ~/gpu/util_sample.sh.new && mv ~/gpu/util_sample.sh.new ~/gpu/util_sample.sh
+				crontab -l 2>/dev/null | grep -qF "gpu/util_sample.sh" || { crontab -l 2>/dev/null; echo "* * * * * $HOME/gpu/util_sample.sh"; } | crontab -
+				crontab -l | grep -F "gpu/util_sample.sh"; ~/gpu/util_sample.sh' < "$usrc" || echo "  (unreachable)"
+		done
+		;;
+	util-summary)
+		# Per box over the last N hours (default 24): CPU % and load/threads (avg, p95), GPU % (avg, p95), RAM free (min),
+		# suites running (avg, max), minutes an exclusive GPU job held the box, and from ~/gpu/admit.tsv how often adaptive
+		# disagreed with the static count (extra = static full but adaptive would admit; fewer = the other way).
+		# `gpu.sh util-summary [hours] | nightly note gpu-adaptive-admission-1 -` posts it (cron on dev02, daily).
+		hrs=${2:-24}
+		[[ $hrs =~ ^[0-9]+$ ]] || die "util-summary [hours]"
+		echo "utilisation, last ${hrs} h ($(date '+%F %H:%M')), admission mode $(adapt_mode):"
 		for b in ${GPU_SUITE_BOXES:-ph staging02 staging}; do
 			set_box "$b"
-			read -r free total gb state < <(box_capacity)
-			printf '%-10s %s/%s suite slots free, %s GB free, %s\n' "$BOX" "$free" "$total" "$gb" "$state"
+			"${SSHQ[@]}" "since=\$((\$(date +%s) - $hrs * 3600)) box=$b"'
+				cat ~/gpu/util.tsv.1 ~/gpu/util.tsv 2>/dev/null | awk -F"\t" -v since="$since" -v box="$box" "
+					function p95(a, n,   i, j, t) { for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j > 0 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t }
+						return n ? a[int((n - 1) * 0.95) + 1] : 0 }
+					\$1 >= since { n++; thr = \$3; l = \$4 / \$3 * 100; ls += l; L[n] = l
+						if (\$5 != \"-\") { nc++; cs += \$5; C[nc] = \$5 }
+						if (\$8 != \"-\") { ng++; gs += \$8; G[ng] = \$8 }
+						if (mn == \"\" || \$7 < mn) mn = \$7; tot = \$6; ss += \$11; if (\$11 > sm) sm = \$11; ex += \$12 }
+					END { if (!n) { printf \"%-10s no samples (gpu.sh util-install %s)\n\", box, box; exit }
+						printf \"%-10s cpu %d%% avg %d%% p95 | load/thr %d%% avg %d%% p95 (%d thr) | gpu %s | ram free min %.0f/%.0f GB | suites %.1f avg %d max | excl %d min | %d samples\n\",
+							box, nc ? cs / nc : 0, p95(C, nc), ls / n, p95(L, n), thr, ng ? sprintf(\"%d%% avg %d%% p95\", gs / ng, p95(G, ng)) : \"-\", mn, tot, ss / n, sm, ex, n }"
+				awk -F"\t" -v since="$since" "\$1 >= since { n++; if (\$3 == \"full\" && \$4 ~ /^admit/) x++; if (\$3 == \"admit\" && \$4 ~ /^refuse/) f++; if (\$3 == \"-\") r++ }
+					END { if (n) printf \"           admission: %d decisions, adaptive would add %d, would refuse %d; adaptive refused %d\n\", n, x, f, r }" ~/gpu/admit.tsv 2>/dev/null' ||
+				echo "$b (unreachable)"
+		done
+		;;
+	capacity)
+		# One line per box: the slots heavy can still hand it. heavy --status prints this.
+		echo "admission: $(adapt_mode) (0 static, log = static + record, 1 adaptive; GPU_ADAPTIVE or ${HEAVY_DIR:-/var/tmp/heavy}/gpu-adaptive)"
+		for b in ${GPU_SUITE_BOXES:-ph staging02 staging}; do
+			set_box "$b"
+			read -r free total gb state util < <(box_capacity)
+			printf '%-10s %s/%s suite slots free, %s GB free, %s, %s\n' "$BOX" "$free" "$total" "$gb" "$state" "${util//,/ }"
 			if [ "$state" = io ]; then echo "           disk I/O error under ~/gpu (nightly ph-sdb-io-errors-1): box is out of the pool"; continue; fi
 			"${SSHQ[@]}" 'for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
 				{ r=$(cat "$w" 2>/dev/null) && [ -n "$r" ] && echo "           running: $r"; }; done' 2>/dev/null || true
