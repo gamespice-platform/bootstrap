@@ -1,3 +1,1 @@
 # repo pack why  (packs awaiting an assets-only republish; fetch_lock skips their code meanwhile)
-zz-modern-weapons gamemann/zz-modern-weapons whole-repo pack, imports needed; republish assets only
-zz-medieval-weapons gamemann/zz-medieval-weapons whole-repo pack, imports needed; republish assets only
