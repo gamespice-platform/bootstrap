@@ -3,7 +3,7 @@
 
     tools/prod_smoke.py scan LOG...                  red on any registry pattern (tools/prod_incidents.json) or a stuck load
     tools/prod_smoke.py pins [--root DIR] [--state FILE] [--fix-days N] [--games a,b] [--update]
-    tools/prod_smoke.py release [--root DIR] [--games a,b] [--no-fetch]     latest Release run red? tag newer than the published pack? a floor above addons.lock? a workflow pinning gs-ci below the floor or on a SHA / @v1 (tools/check_ci_pins.py)? a store pack mounted into a subfolder carrying code or a project.godot (tools/check_mounts.py)?
+    tools/prod_smoke.py release [--root DIR] [--games a,b] [--no-fetch]     latest Release run red? tag newer than the published pack? a floor above addons.lock? a workflow pinning gs-ci below the floor or on a SHA / @v1 (tools/check_ci_pins.py)? a store pack mounted into a subfolder carrying code or a project.godot (tools/check_mounts.py)? a game floor above the CDN-served pack's API (tools/release_health.py served)?
     tools/prod_smoke.py gate --id REPO [--expect VERSION] [--no-browser]      (what every publish script ends with)
     tools/prod_smoke.py run  [--sweep PATH] [--only repo,..] [--out DIR] [--local] [--no-browser]
 
@@ -230,7 +230,16 @@ def cmd_release(a):
         for line in judge_release(g, run, tag, served_v):
             print(line); red += 1
     print(f"prod_smoke release: {n} game(s), {red} red")
-    return 1 if (red | lock_floors(a) | ci_pins(a) | mounts(a)) else 0
+    return 1 if (red | lock_floors(a) | ci_pins(a) | mounts(a) | served_packs(a)) else 0
+
+
+def served_packs(a):
+    """1 when a game's floor for a CDN pack addon (fc_weapons) is above the level of the version the CDN serves, or the
+    server lock pins a pack newer than the CDN serves (tools/release_health.py served; incident 2026-12-10)."""
+    sys.path.insert(0, HERE)
+    import release_health
+    ns = argparse.Namespace(root=a.root, games=getattr(a, "games", None), no_fetch=True)
+    return 1 if release_health.cmd_served(ns) == 1 else 0
 
 
 def lock_floors(a):
@@ -269,6 +278,7 @@ def cmd_run(a):
     red |= lock_floors(a)
     red |= ci_pins(a)
     red |= mounts(a)
+    red |= served_packs(a)
     if not red and a.update_state:
         pa.update = True; cmd_pins(pa)
     print("prod_smoke run:", "RED" if red else "green", f"(logs {out})")

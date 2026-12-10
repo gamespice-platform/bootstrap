@@ -1,0 +1,92 @@
+"""Run: python3 -m unittest discover -s tools -p 'test_release_health.py'
+
+Every case is a state seen in the 2026-12-10 incident (prod_incidents.json pack-release-red-2026-12)."""
+import os, sys, unittest
+sys.path.insert(0, os.path.dirname(__file__))
+import release_health as rh
+
+H = 3600
+NOW = 1_000_000_000.0
+
+
+def run(tag, conclusion, age_h, status="completed", rid=48655596381):
+    return {"id": rid, "tag": tag, "conclusion": conclusion, "status": status, "created": NOW - age_h * H, "url": "u"}
+
+
+class Stale(unittest.TestCase):
+    def test_red_for_six_days_is_stale(self):  # FC v0.1.112, 165 h
+        red, _ = rh.judge_stale("game-fatal-contact", run("v0.1.112", "failure", 165), "v0.1.112", NOW - 165 * H, NOW, 6)
+        self.assertEqual(len(red), 1)
+        self.assertIn("STALE RED game-fatal-contact v0.1.112", red[0])
+        self.assertIn("165 h", red[0])
+
+    def test_fresh_red_is_a_note(self):
+        red, notes = rh.judge_stale("fc-weapons", run("v1.4.88", "failure", 1), "v1.4.88", NOW - H, NOW, 6)
+        self.assertEqual(red, [])
+        self.assertIn("red (fresh)", notes[0])
+
+    def test_green_and_pending_are_quiet(self):
+        self.assertEqual(rh.judge_stale("r", run("v1", "success", 99), "v1", NOW - 99 * H, NOW, 6), ([], []))
+        self.assertEqual(rh.judge_stale("r", run("v1", None, 99, "in_progress"), "v1", NOW - 99 * H, NOW, 6), ([], []))
+
+    def test_tag_with_no_release_run(self):  # a tag nobody released
+        red, _ = rh.judge_stale("r", run("v0.1.69", "success", 400), "v0.1.70", NOW - 383 * H, NOW, 6)
+        self.assertIn("has no Release run", red[0])
+
+    def test_only_tag_triggered_release_counts(self):  # gs-ci's release.yml is a reusable workflow
+        self.assertTrue(rh.on_tag("name: Release\non:\n    push:\n        tags: ['v*']\njobs:\n  a: 1\n"))
+        self.assertFalse(rh.on_tag("name: Release\non:\n    workflow_call:\n        inputs: {}\njobs:\n  tags: x\n"))
+
+    def test_identity_ignores_age(self):
+        a = "STALE RED fc-weapons v1.4.88 Release failure for 7 h (u)"
+        b = "STALE RED fc-weapons v1.4.88 Release failure for 9 h (u)"
+        self.assertEqual(rh.key_of(a), rh.key_of(b))
+
+
+class Served(unittest.TestCase):
+    def test_floor_above_served_pack_is_red(self):  # FC floor 61, CDN fc-weapons 1.4.85 = 54
+        out = rh.judge_served("game-fatal-contact", "origin/main", {"fc_weapons": 61}, {"fc_weapons": 54}, "fc-weapons", "1.4.85")
+        self.assertEqual(len(out), 1)
+        self.assertIn("floor 61 > CDN-served fc-weapons 1.4.85 (level 54)", out[0])
+
+    def test_floor_at_or_below_served_is_green(self):
+        self.assertEqual(rh.judge_served("g", "v1", {"fc_weapons": 54, "gs_core": 99}, {"fc_weapons": 54}, "fc-weapons", "1.4.85"), [])
+
+    def test_lock_pin_ahead_of_cdn_is_red(self):  # lock v1.4.88, CDN 1.4.85
+        self.assertEqual(len(rh.judge_lock_pin({"fc-weapons": "v1.4.88"}, "fc-weapons", "1.4.85")), 1)
+        self.assertEqual(rh.judge_lock_pin({"fc-weapons": "v1.4.85"}, "fc-weapons", "1.4.85"), [])
+
+
+class Repo(unittest.TestCase):
+    GREEN_SERVER = run("v0.1.191", "success", 200, rid=1)
+    RED_SERVER = run("v0.1.193", "failure", 163, rid=47258246333)
+
+    def test_server_compat_red_blocks_even_with_fixes_red(self):  # fc-weapons v1.4.88 after v1.4.87
+        out = rh.judge_repo("zees-games/fc-weapons", run("v1.4.87", "failure", 30, rid=48399018718),
+                            "release / release / A released server can run this pack", "48399018718", True, self.GREEN_SERVER)
+        self.assertEqual(len(out), 1)
+        self.assertIn("another tag fails the same way", out[0])
+
+    def test_other_red_needs_explicit_fixes_red(self):
+        r = run("v1.4.87", "failure", 30, rid=5)
+        out = rh.judge_repo("o/r", r, "validate / validate / Import, parse, and run every suite", None, False, None)
+        self.assertIn("--fixes-red 5", out[0])
+        self.assertEqual(rh.judge_repo("o/r", r, "validate / validate / Import, parse, and run every suite", "5", False, None), [])
+
+    def test_red_server_release_blocks_server_judged_repos(self):  # server v0.1.193 red 6.5 days
+        out = rh.judge_repo("zees-games/fc-weapons", run("v1.4.85", "success", 200), "", None, True, self.RED_SERVER)
+        self.assertEqual(len(out), 1)
+        self.assertIn("never went live", out[0])
+        self.assertEqual(rh.judge_repo("gamespice-platform/sim", run("v0.2.45", "success", 2), "", None, False, self.RED_SERVER), [])
+
+    def test_green_is_green(self):
+        self.assertEqual(rh.judge_repo("o/r", run("v1", "success", 2), "", None, True, self.GREEN_SERVER), [])
+
+    def test_judges_server(self):
+        self.assertTrue(rh.judges_server("    with:\n      pack: true\n"))
+        self.assertTrue(rh.judges_server("      server-compat: true\n"))
+        self.assertFalse(rh.judges_server("      godot: true\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

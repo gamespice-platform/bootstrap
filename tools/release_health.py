@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Release health across EVERY repository with a Release workflow: games, maps, gs-* addons, weapon packs, server-deploy.
+
+    tools/release_health.py stale  [--root DIR] [--hours 6] [--state FILE] [--nightly KEY] [--repos a,b] [--fetch]
+    tools/release_health.py served [--root DIR] [--games a,b] [--no-fetch]
+    tools/release_health.py repo OWNER/REPO [--root DIR] [--fixes-red RUN_ID]      (what tag-gate.sh asks before a tag)
+
+Why (incident 2026-12-10, gs-bootstrap tools/prod_incidents.json "pack-release-red-2026-12"): fc-weapons v1.4.87 and
+v1.4.88, gs-server-deploy v0.1.192/193, Fatal Contact v0.1.109-112, Playlot, mg-* Releases sat red for up to 13 days.
+prod_smoke.py release covered games only, said "red" with no age, and nothing stopped the next tag; the CDN stayed on
+fc-weapons 1.4.85 (API 54) while FC's floor rose to 61.
+
+stale   per repo (a real checkout under --root with .github/workflows/release.yml, owner/repo from its origin URL):
+          RED   the newest Release run (one gh call per repo) is completed and not a success, and the run was CREATED
+                (its tag pushed) more than --hours ago (default 6): "STALE RED", with its age and failing step.
+          RED   the newest v* tag is older than --hours and has no Release run at all (a tag nobody released).
+          note  red but younger than --hours (fresh: somebody may be on it).
+        --state FILE writes {"generated", "hours", "red": [...]} for session-start.sh. --nightly KEY files or notes a
+        top-priority Nightly item through the `nightly` CLI when the stale set changed since the last --state.
+served  what prod can actually load: the weapon/content packs ship from the CDN's latest.json, not from the lock.
+          RED   a game's newest tag or origin/main floor (requires.floor.json) for a pack addon (fc_weapons, ...) is
+                above the API level of the version the CDN serves (FC floor 61 vs fc-weapons 1.4.85 = 54).
+          RED   gs-server-deploy's origin/main addons.lock pins a pack version newer than the CDN serves.
+repo    before tagging OWNER/REPO (tag-gate.sh): exit 1 when
+          RED   the repo's newest Release run is red. Names the failing step and prints the tail of its log, because a
+                red Release is a prod incident and is never explained away as "stale server" unread. When the failing
+                step is NOT a server-compat/prod gate, --fixes-red RUN_ID (that exact run) lets a tag that fixes it go
+                ahead; a server-compat red is fixed in the server, never by another tag.
+          RED   the repo's Release judges against the released server (pack: true / server-compat), and
+                gs-server-deploy's newest tag's Release is not a success: the server those checks read is not live.
+Exit 0 green, 1 red, 2 usage. gh via GH_CMD (default "sudo -u core gh"). Tests: tools/test_release_health.py.
+"""
+import argparse, concurrent.futures, datetime, glob, json, os, re, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check_lock_floors as clf  # noqa: E402
+
+ORIGIN = os.environ.get("CONTENT_ORIGIN", "https://content.gamespice.net")
+OWNER = os.environ.get("CONTENT_OWNER", "gamemann")
+SERVER = "gs-server-deploy"
+# Packs prod loads from the CDN's latest.json (the shell carries no external addons): repo -> addon folders.
+CDN_PACKS = {"fc-weapons": ["fc_weapons", "arena_weapons"], "zee-gs-weapons": ["zee_weapons"]}  # gs-rename: keep
+SERVER_STEPS = re.compile(r"server.compat|released server|prod.gate|candidate smoke", re.I)
+
+
+def gh_cmd():
+    return os.environ.get("GH_CMD", "sudo -u core gh").split()
+
+
+def gh_json(path):
+    r = subprocess.run(gh_cmd() + ["api", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError((r.stdout.strip() or r.stderr.strip())[:200])
+    return json.loads(r.stdout)
+
+
+def ts(s):
+    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def slug_of(url):
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(\.git)?$", url or "")
+    return "%s/%s" % (m[1], m[2]) if m else None
+
+
+# Repos whose tags are never released on purpose (source packs are never published, feedback-no-source-pack-assets).
+SKIP = set(os.environ.get("RELEASE_HEALTH_SKIP", "zed-gs-weapons").split(","))
+
+
+def on_tag(yml):
+    """True when a release.yml runs on a pushed tag (gs-ci's release.yml is a reusable workflow_call, not a Release)."""
+    head = (yml or "").split("\njobs:", 1)[0]
+    return bool(re.search(r"^\s*tags\s*:", head, re.M))
+
+
+def repos_under(root, only=None):
+    """{checkout dir name: owner/repo} for real checkouts (not symlinks, not wt-*) whose origin/main has a release.yml."""
+    out, seen = {}, set()
+    names = only.split(",") if only else sorted(os.listdir(root))
+    for n in names:
+        d = os.path.join(root, n)
+        if os.path.islink(d) or n.startswith("wt-") or not os.path.isdir(os.path.join(d, ".git")):
+            continue
+        if n in SKIP or not on_tag(clf.git(d, "show", "origin/main:.github/workflows/release.yml")):
+            continue
+        s = slug_of((clf.git(d, "remote", "get-url", "origin") or "").strip())
+        if s and s not in seen:
+            seen.add(s); out[n] = s
+    return out
+
+
+def newest_run(slug, tag=None):
+    """Newest Release run as a dict (id, tag, conclusion, status, created), or None. tag= limits it to that tag."""
+    q = "repos/%s/actions/workflows/release.yml/runs?per_page=1%s" % (slug, "&branch=" + tag if tag else "")
+    try:
+        runs = gh_json(q).get("workflow_runs") or []
+    except RuntimeError as e:
+        if '"Not Found"' in str(e):  # no release.yml in that repository: nothing released, nothing red
+            return None
+        raise
+    if not runs:
+        return None
+    r = runs[0]
+    return {"id": r["id"], "tag": r["head_branch"], "conclusion": r["conclusion"], "status": r["status"],
+            "created": ts(r["created_at"]), "url": r["html_url"]}
+
+
+def failing_step(slug, run_id):
+    """(job id, 'job / step') of the first failed step of a run, or (None, '')."""
+    try:
+        for j in gh_json("repos/%s/actions/runs/%d/jobs?per_page=100" % (slug, run_id)).get("jobs") or []:
+            if j.get("conclusion") == "failure":
+                st = next((s["name"] for s in j.get("steps") or [] if s.get("conclusion") == "failure"), "?")
+                return j["id"], "%s / %s" % (j["name"], st)
+    except Exception:
+        pass
+    return None, ""
+
+
+def judge_stale(repo, run, tag, tag_time, now, hours):
+    """(red lines, notes) for one repo; pure. run: newest_run() dict or None; tag/tag_time: newest local v* tag."""
+    red, notes, lim = [], [], hours * 3600
+    if run and run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
+        age = now - run["created"]
+        line = "%s %s Release %s for %.0f h (%s)" % (repo, run["tag"], run["conclusion"], age / 3600, run["url"])
+        (red if age > lim else notes).append(("STALE RED " if age > lim else "red (fresh) ") + line)
+    if tag and tag_time and now - tag_time > lim and (not run or clf.vkey(tag) > clf.vkey(run["tag"] or "v0")):
+        red.append("STALE RED %s %s: tagged %.0f h ago and has no Release run" % (repo, tag, (now - tag_time) / 3600))
+    return red, notes
+
+
+def cmd_stale(a):
+    now = time.time()
+    repos = repos_under(a.root, a.repos)
+
+    def one(item):
+        n, slug = item
+        d = os.path.join(a.root, n)
+        if a.fetch:
+            clf.git(d, "fetch", "-q", "--tags", "origin")
+        tag = clf.newest_tag(d)
+        tt = clf.git(d, "log", "-1", "--format=%ct", tag) if tag else None
+        try:
+            run = newest_run(slug)
+        except Exception as e:
+            return n, None, ["note %s: gh failed (%s)" % (n, str(e)[:80])]
+        red, notes = judge_stale(n, run, tag, float(tt) if tt and tt.strip() else None, now, a.hours)
+        if red and run and run["status"] == "completed" and run["conclusion"] != "success":
+            _, step = failing_step(slug, run["id"])
+            red = [l + (" at '%s'" % step if step and "has no Release run" not in l else "") for l in red]
+        return n, red, notes
+
+    reds, gh_fail = [], 0
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        for n, red, notes in ex.map(one, sorted(repos.items())):
+            gh_fail += red is None
+            reds += red or []
+            if not a.quiet:
+                for l in notes:
+                    print(l)
+    for l in reds:
+        print(l)
+    print("release_health stale: %d repo(s), %d stale red (> %g h)%s" % (len(repos), len(reds), a.hours,
+          ", %d gh failure(s)" % gh_fail if gh_fail else ""))
+    if gh_fail == len(repos) and repos:
+        print("SKIP release_health stale: gh unreachable"); return 0
+    prev = []
+    if a.state:
+        try:
+            prev = json.load(open(a.state)).get("red", [])
+        except Exception:
+            prev = []
+        os.makedirs(os.path.dirname(os.path.abspath(a.state)), exist_ok=True)
+        tmp = a.state + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"generated": int(now), "hours": a.hours, "red": reds}, f, indent=1); f.write("\n")
+        os.replace(tmp, a.state)
+    if a.nightly and reds and sorted(key_of(l) for l in reds) != sorted(key_of(l) for l in prev):
+        file_nightly(a.nightly, reds, a.hours)
+    return 1 if reds else 0
+
+
+def key_of(line):
+    """'STALE RED repo vX ...' -> 'repo vX' (the identity of a stale red, its age changes every run)."""
+    return " ".join(line.split()[2:4])
+
+
+def file_nightly(key, reds, hours):
+    body = ("Releases red for more than %g h (tools/release_health.py stale). A red Release on a tag is a prod incident: "
+            "read the failing step's log, fix the cause, re-run or re-tag. Never explain it away as 'stale server'.\n\n%s"
+            % (hours, "\n".join(reds)))
+    have = subprocess.run(["nightly", "show", key], capture_output=True, text=True)
+    if have.returncode == 0:
+        subprocess.run(["nightly", "note", key, body], capture_output=True, text=True)
+        subprocess.run(["nightly", "set", key, "--status", "open", "--top"], capture_output=True, text=True)
+    else:
+        subprocess.run(["nightly", "add", "--key", key, "--kind", "issue", "--top", "--title",
+                        "Stale red Releases: %d repo(s) red > %g h" % (len(reds), hours), "--body", body,
+                        "--done-when", "tools/release_health.py stale exits 0"], capture_output=True, text=True)
+
+
+def pack_levels(root, pack, version):
+    """{addon: LEVEL} of a pack at tag v<version>; {} when unreadable."""
+    d = os.path.join(root, pack)
+    out = {}
+    for addon in CDN_PACKS.get(pack, [pack.replace("-", "_")]):
+        lv = clf.level_at(d, "v" + version, addon) if os.path.isdir(d) else None
+        if lv is not None:
+            out[addon] = lv
+    return out
+
+
+def judge_served(game, ref, need, levels, pack, served_v):
+    """RED lines for a game whose floor for a pack addon is above the served pack's level; pure."""
+    return ["RED %s %s: %s floor %d > CDN-served %s %s (level %d): prod cannot load it -> publish the pack" %
+            (game, ref, addon, need[addon], pack, served_v, lv)
+            for addon, lv in sorted(levels.items()) if (need.get(addon) or 0) > lv]
+
+
+def judge_lock_pin(lock, pack, served_v):
+    pin = lock.get(pack)
+    if pin and served_v and clf.vkey(pin) > clf.vkey(served_v):
+        return ["RED %s addons.lock pins %s %s but the CDN serves %s: the server is judged against a pack prod does not load"
+                % (SERVER, pack, pin, served_v)]
+    return []
+
+
+def served_version(pack):
+    u = "%s/content/%s/%s/latest.json" % (ORIGIN, OWNER, pack)
+    return json.loads(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "release_health/1"}),
+                                             timeout=30).read())["version"]
+
+
+def cmd_served(a):
+    fetch = not a.no_fetch
+    sd = os.path.join(a.root, SERVER)
+    if fetch:
+        clf.git(sd, "fetch", "-q", "origin", "main")
+    lock = clf.parse_lock(clf.git(sd, "show", "origin/main:addons.lock") or "")
+    games = a.games.split(",") if a.games else sorted(
+        os.path.basename(x) for x in glob.glob(os.path.join(a.root, "*"))
+        if re.match(r"(game|mg)-", os.path.basename(x)) and not x.endswith("-maps") and not os.path.islink(x))
+    red = []
+    for pack in CDN_PACKS:
+        try:
+            v = served_version(pack)
+        except Exception as e:
+            if getattr(e, "code", None) == 404:
+                print("note %s: not published" % pack); continue
+            print("SKIP release_health served: CDN unreachable (%s)" % e); return 0
+        if fetch and os.path.isdir(os.path.join(a.root, pack)):
+            clf.git(os.path.join(a.root, pack), "fetch", "-q", "--tags", "origin")
+        levels = pack_levels(a.root, pack, v)
+        if not levels:
+            print("note %s: served %s, no readable level (no checkout or tag v%s)" % (pack, v, v)); continue
+        red += judge_lock_pin(lock, pack, v)
+        for g in games:
+            d = os.path.join(a.root, g)
+            if fetch:
+                clf.git(d, "fetch", "-q", "--tags", "origin")
+            for ref in [r for r in (clf.newest_tag(d), "origin/main") if r]:
+                red += [l for l in judge_served(g, ref, clf.needs_at(d, ref), levels, pack, v)
+                        if l.split(": ", 1)[1] not in [x.split(": ", 1)[1] for x in red]]
+    for l in red:
+        print(l)
+    print("release_health served: %d red" % len(red))
+    return 1 if red else 0
+
+
+def judges_server(release_yml):
+    """True when a Release workflow runs the server-compat / pack gates against the released server."""
+    return bool(re.search(r"^\s*(pack|server-compat)\s*:\s*true\b", release_yml or "", re.M))
+
+
+def judge_repo(slug, run, step, fixes_red, uses_server, server_run):
+    """RED lines before tagging slug; pure. run/server_run: newest_run() dicts or None; step: failing step text."""
+    red = []
+    if run and run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
+        why = "RED %s: its newest Release (%s, run %d) is %s at '%s'. Read that log; a red Release on a tag is a prod incident" % (
+            slug, run["tag"], run["id"], run["conclusion"], step or "?")
+        if SERVER_STEPS.search(step or ""):
+            red.append(why + ". It failed against the released server: fix the server/lock and re-run it, another tag fails the same way")
+        elif str(fixes_red) != str(run["id"]):
+            red.append(why + ". If this tag fixes it, pass --fixes-red %d" % run["id"])
+    if uses_server:
+        if not server_run:
+            red.append("RED %s: gs-server-deploy has no Release run; its server-compat has no live server to judge" % slug)
+        elif server_run["conclusion"] != "success" or server_run["status"] != "completed":
+            red.append("RED %s: gs-server-deploy %s Release is %s (%s): this repo's Release judges against a server that never went live. "
+                       "Fix the server release first" % (slug, server_run["tag"], server_run["conclusion"] or server_run["status"], server_run["url"]))
+    return red
+
+
+def cmd_repo(a):
+    slug = a.slug
+    d = next((os.path.join(a.root, n) for n, s in repos_under(a.root).items() if s == slug), None)
+    yml = clf.git(d, "show", "origin/main:.github/workflows/release.yml") if d else None
+    if yml is None:
+        try:
+            r = subprocess.run(gh_cmd() + ["api", "repos/%s/contents/.github/workflows/release.yml" % slug,
+                                           "-H", "Accept: application/vnd.github.raw"], capture_output=True, text=True)
+            yml = r.stdout if r.returncode == 0 else ""
+        except Exception:
+            yml = ""
+    try:
+        run = newest_run(slug)
+        job, step = failing_step(slug, run["id"]) if run and run["conclusion"] not in (None, "success", "skipped") else (None, "")
+        sslug = slug_of((clf.git(os.path.join(a.root, SERVER), "remote", "get-url", "origin") or "").strip()) \
+            or "gamespice-platform/server-deploy"
+        uses = judges_server(yml) and slug != sslug
+        srun = None
+        if uses:
+            sd = os.path.join(a.root, SERVER)
+            clf.git(sd, "fetch", "-q", "--tags", "origin")
+            stag = "v" + max((t[1:] for t in (clf.git(sd, "tag", "--list", "v*") or "").split()
+                              if re.fullmatch(r"v\d+\.\d+\.\d+", t)), key=clf.vkey, default="0.0.0")
+            srun = newest_run(sslug, stag)
+    except Exception as e:
+        print("RED %s: cannot read Release state (%s); not tagging blind" % (slug, str(e)[:120])); return 1
+    red = judge_repo(slug, run, step, a.fixes_red, uses, srun)
+    if red and job:
+        r = subprocess.run(gh_cmd() + ["api", "repos/%s/actions/jobs/%d/logs" % (slug, job)], capture_output=True, text=True)
+        tail = [l for l in r.stdout.splitlines() if re.search(r"error|fail|refus|needs|RED", l, re.I)][-8:]
+        if tail:
+            print("--- failing step log (last error lines) ---\n" + "\n".join(l[:240] for l in tail) + "\n---")
+    for l in red:
+        print(l)
+    print("release_health repo %s: %s" % (slug, "RED, do NOT tag" if red else "green"))
+    return 1 if red else 0
+
+
+def main():
+    root = os.environ.get("GS_ROOT", os.path.dirname(os.path.dirname(HERE)))
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("stale"); s.add_argument("--root", default=root); s.add_argument("--hours", type=float, default=6)
+    s.add_argument("--state"); s.add_argument("--nightly"); s.add_argument("--repos"); s.add_argument("--fetch", action="store_true")
+    s.add_argument("--quiet", action="store_true")
+    v = sub.add_parser("served"); v.add_argument("--root", default=root); v.add_argument("--games"); v.add_argument("--no-fetch", action="store_true")
+    r = sub.add_parser("repo"); r.add_argument("slug"); r.add_argument("--root", default=root); r.add_argument("--fixes-red")
+    a = p.parse_args()
+    return {"stale": cmd_stale, "served": cmd_served, "repo": cmd_repo}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
