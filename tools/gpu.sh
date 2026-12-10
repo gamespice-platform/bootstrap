@@ -583,9 +583,20 @@ RUN_IMPORT='cd "$1" || exit 0
 g=$2 log=$3 re=$4 cc=.godot/global_script_class_cache.cfg
 ! grep -q "class\": &\"Dot" "$cc" 2>/dev/null || rm -f "$cc" .godot/uid_cache.bin
 imp() { timeout 900 "$g" --headless --path . --import >"$log" 2>&1 </dev/null; }
-if [ ! -f "$cc" ] || [ -n "$(find -L . -path ./.godot -prune -o \( -name "*.import" -o -name "*.glb" -o -name "*.gd" \) -newer "$cc" -print -quit)" ]; then
+miss() { find -L . \( -path ./.godot -o -path ./.git \) -prune -o -name "*.import" -print | while read -r f; do [ -e "${f%.import}" ] || continue; grep -q "^valid=false" "$f" && continue; grep "^dest_files=" "$f" | grep -o "res://[^\"]*" | while read -r p; do [ -e "${p#res://}" ] || { echo "${f%.import}"; break; }; done; done; }
+need=0
+if [ ! -f "$cc" ] || [ -n "$(find -L . -path ./.godot -prune -o \( -name "*.import" -o -name "*.glb" -o -name "*.gd" \) -newer "$cc" -print -quit)" ]; then need=1; fi
+m=$(miss)
+for try in 1 2 3; do
+	[ "$need" = 1 ] || [ -n "$m" ] || break
 	imp
 	if grep -qE "$re" "$log"; then rm -f "$cc" .godot/uid_cache.bin; imp; fi
+	need=0; m=$(miss)
+	[ -z "$m" ] || echo "gpu.sh: import of ${1##*/} on $(hostname) left $(echo "$m" | wc -l) outputs missing after try $try (first: $(echo "$m" | head -1))" >&2
+done
+if [ -n "$m" ] && ! { [ -f "$log" ] && grep -qE "$re" "$log"; }; then
+	echo "gpu.sh: BUSY the import of ${1##*/} on $(hostname) is still incomplete after 3 tries ($(echo "$m" | wc -l) outputs missing); job given back, not run on a partial import" >&2
+	exit 75
 fi
 [ -f "$log" ] && grep -qE "$re" "$log" || exit 0
 rm -f "$cc" .godot/uid_cache.bin
