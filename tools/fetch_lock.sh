@@ -239,6 +239,11 @@ def _fetch(rel, dest, sha, retries=4, pg=None):
         except (urllib.error.URLError, IOError, OSError) as e:
             credit(pg, -mine)
             if attempt == retries - 1: raise
+            # HTTP 404 is final: the pin names something the CDN does not have (retired version), so retrying only waits.
+            # Every base gets one look (a mirror may have it), then it fails at once; only 5xx and network errors are retried.
+            if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+                if attempt >= len(bases) - 1: raise
+                print("404 %s, trying the next base" % url, flush=True); continue
             print("retry %s (%s)" % (url, e), flush=True)
             time.sleep(2 ** attempt)
 
@@ -314,7 +319,7 @@ def do_pack(p):
             run_all(todo)
             open(stamp, "w").write(want + "\n"); print("mirrored", pid, ver)
         except Exception as e:
-            print("FAILED", pid, ver, e, file=sys.stderr); return 1
+            print("FAILED", pid, ver, e, "(lock %s)" % os.path.abspath(lock), file=sys.stderr); return 1
         return 0
     if kind != "store": return 0
     w = wanted(p)
@@ -360,7 +365,7 @@ def do_pack(p):
         os.remove(man)
         print("fetched", pid, ver, n, "files")
     except Exception as e:
-        print("FAILED", pid, ver, e, file=sys.stderr); return 1
+        print("FAILED", pid, ver, e, "(lock %s)" % os.path.abspath(lock), file=sys.stderr); return 1
     return 0
 
 bad = 0

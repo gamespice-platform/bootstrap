@@ -127,13 +127,13 @@ foreach ($p in $doc.packs) {
                   Failed = @(); Abort = [hashtable]::Synchronized(@{ Stop = $false }) }
         $ctxs += $ctx
         foreach ($t in $todo) { $queue += @{ Ctx = $ctx; T = $t } }
-    } catch { Write-Host "FAILED $($p.id) $($p.version) $_" -ForegroundColor Red; $bad++ }
+    } catch { Write-Host "FAILED $($p.id) $($p.version) $_ (lock $Lock)" -ForegroundColor Red; $bad++ }
 }
 
 function Complete-Pack($ctx) {
     $p = $ctx.P; $ctx.Done = $true
     if ($ctx.Failed.Count) {
-        Write-Host "FAILED $($p.id) $($p.version) $($ctx.Failed[0])$(if ($ctx.Failed.Count -gt 1) { " (+$($ctx.Failed.Count - 1) more files)" })" -ForegroundColor Red
+        Write-Host "FAILED $($p.id) $($p.version) $($ctx.Failed[0])$(if ($ctx.Failed.Count -gt 1) { " (+$($ctx.Failed.Count - 1) more files)" }) (lock $Lock)" -ForegroundColor Red
         return 1
     }
     Set-Content -NoNewline -Path $ctx.Stamp -Value "$($ctx.Want)`n"

@@ -1,0 +1,5 @@
+# CDN hosts that are retired. A content.lock.json whose `origin` is one of these comes from a stale (pre-rename) clone:
+# tools/fetch_all.sh / fetch_all.ps1 skip it with a STALE line (never deleting anything). One host per line (no scheme, no path).
+# Read by fetch_all.sh and fetch_all.ps1; this file is the only list.
+x-tmc-storez
+dev.dotgames.org

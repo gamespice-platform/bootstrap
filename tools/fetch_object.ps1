@@ -56,6 +56,11 @@ function Fetch([string]$rel, [string]$dest, [string]$sha, $entry = $null, $prog 
         } catch {
             if ($prog) { $prog.Done = $before }
             if ($i -eq 3) { throw }
+            # HTTP 404 is final (the pin names something the CDN lacks): every base gets one look, then fail at once; retry only 5xx / network errors.
+            if ($_.Exception.Message -match 'HTTP 404') {
+                if ($i -ge $bases.Count - 1) { throw }
+                Write-Host "404 $b/$rel, trying the next base" -ForegroundColor DarkYellow; continue
+            }
             Write-Host "retry $b/$rel ($($_.Exception.Message))" -ForegroundColor DarkYellow
             Start-Sleep -Seconds ([math]::Pow(2, $i))
         }
