@@ -24,7 +24,8 @@
     {"id": "airdrift-class-name-parse-2026-12", "game": "game-airdrift", "date": "2026-12-08",
      "symptom": "Live game-airdrift 0.1.46 failed to parse: class_name AirdriftMapErrorCover is not registered in a mounted pack (fix 0a9deea in tag v0.1.47; v0.1.47 Release was red on server-compat, so 0.1.46 stayed live).",
      "pattern": "Could not resolve class|Identifier \"?\\w+\"? not declared in the current scope|AirdriftMapErrorCover",
-     "sample": "6.1 [error] Parse Error: Identifier \"AirdriftMapErrorCover\" not declared in the current scope."}
+     "sample": "6.1 [error] Parse Error: Identifier \"AirdriftMapErrorCover\" not declared in the current scope.",
+     "lesson": "2026-12-10 release deadlock: the server-deploy candidate smoke (8727507) cannot PASS while 0.1.46 is live, and v0.1.47 cannot publish until a server tag newer than v0.1.193 exists, because its Release resolved addons at their main heads (gs_player_char 86, untagged). latest.json never moves backwards; the only documented way back is deleting the bad version on the site (tombstone, files purged, not reversible). A pack fix must be releasable against the newest RELEASED server lock, else a live parse error blocks every shell release."}
   ],
   "loading": {"stuck": "Loading the map", "loaded": "world built|world drawn|map changed|map loaded|map began|round began|round begun|mountain is ready"}
 }
