@@ -103,4 +103,11 @@ nf=$(awk -F'\t' '{print NF}' <<<"$last"); cpu=$(cut -f5 <<<"$last")
 UTIL_DIR=$home/u UTIL_MAX_ROWS=2 bash "$here/tools/util_sample.sh"
 [[ -s $home/u/util.tsv.1 && ! -e $home/u/util.tsv ]] && ok "util.tsv rolls over" || bad "util.tsv did not roll"
 
+# util-summary through a fake ssh: a box with samples but no admit.tsv yet is summarised, not "(unreachable)".
+mkdir -p "$home/fb" "$home/sh/gpu"
+printf '#!/bin/bash\nHOME=%q exec bash -c "${@: -1}"\n' "$home/sh" > "$home/fb/ssh"; chmod +x "$home/fb/ssh"
+printf '%s\tstaging02\t12\t1.2\t40\t31\t22\t25\t900\t8192\t2\t0\n' "$(date +%s)" > "$home/sh/gpu/util.tsv"
+out=$(PATH=$home/fb:$PATH GPU_SUITE_BOXES=staging02 HEAVY_DIR=$home/hd bash "$here/tools/gpu.sh" util-summary 1 2>&1)
+[[ $out == *"staging02  cpu 40% avg"* && $out != *unreachable* ]] && ok "util-summary without admit.tsv" || bad "util-summary: $out"
+
 [[ $fail == 0 ]] && echo "all passed" || { echo "$fail failed"; exit 1; }

@@ -2789,7 +2789,8 @@ case "${1:-}" in
 		# Per box over the last N hours (default 24): CPU % and load/threads (avg, p95), GPU % (avg, p95), RAM free (min),
 		# suites running (avg, max), minutes an exclusive GPU job held the box, and from ~/gpu/admit.tsv how often adaptive
 		# disagreed with the static count (extra = static full but adaptive would admit; fewer = the other way).
-		# `gpu.sh util-summary [hours] | nightly note gpu-adaptive-admission-1 -` posts it (cron on dev02, daily).
+		# Posted daily from gamedev's crontab on dev02: nightly note gpu-adaptive-admission-1 "$(gpu.sh util-summary)"
+		# (the text goes as an argument: nightly note does not read stdin through its sudo wrapper).
 		hrs=${2:-24}
 		[[ $hrs =~ ^[0-9]+$ ]] || die "util-summary [hours]"
 		echo "utilisation, last ${hrs} h ($(date '+%F %H:%M')), admission mode $(adapt_mode):"
@@ -2807,7 +2808,7 @@ case "${1:-}" in
 						printf \"%-10s cpu %d%% avg %d%% p95 | load/thr %d%% avg %d%% p95 (%d thr) | gpu %s | ram free min %.0f/%.0f GB | suites %.1f avg %d max | excl %d min | %d samples\n\",
 							box, nc ? cs / nc : 0, p95(C, nc), ls / n, p95(L, n), thr, ng ? sprintf(\"%d%% avg %d%% p95\", gs / ng, p95(G, ng)) : \"-\", mn, tot, ss / n, sm, ex, n }"
 				awk -F"\t" -v since="$since" "\$1 >= since { n++; if (\$3 == \"full\" && \$4 ~ /^admit/) x++; if (\$3 == \"admit\" && \$4 ~ /^refuse/) f++; if (\$3 == \"-\") r++ }
-					END { if (n) printf \"           admission: %d decisions, adaptive would add %d, would refuse %d; adaptive refused %d\n\", n, x, f, r }" ~/gpu/admit.tsv 2>/dev/null' ||
+					END { if (n) printf \"           admission: %d decisions, adaptive would add %d, would refuse %d; adaptive refused %d\n\", n, x, f, r }" ~/gpu/admit.tsv 2>/dev/null; true' ||
 				echo "$b (unreachable)"
 		done
 		;;
