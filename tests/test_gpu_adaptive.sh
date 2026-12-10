@@ -95,6 +95,35 @@ hold rt.1.lock
 expect "mode 1: the real-time cap still holds" "BUSY 1 real-time" "$(HOME=$home GPU_MIN_DISK_GB=0 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=0 bash "$snip" proj 2 1 6 me 0 600 game 0 4 1 1 30 true 2>&1)"
 release
 
+# Light exclusive jobs (cdp Chrome): in mode 1 the lock chain shares the box with suites; modes 0 / log keep the old chain.
+chainfn=$home/chain.sh
+sed -n '/^adapt_mode() {/,/^}/p;/^cdp_lock_chain() {/,/^}/p' "$here/tools/gpu.sh" > "$chainfn"
+cc() { bash -c ". '$chainfn'; cdp_lock_chain"; }
+expect "chain mode 0: the old exclusive chain" "flock -n -o ~/gpu/.gate flock -n -o ~/gpu/.lock" "$(GPU_ADAPTIVE=0 cc)"
+expect "chain mode log: the old exclusive chain" "flock -n -o ~/gpu/.gate flock -n -o ~/gpu/.lock" "$(GPU_ADAPTIVE=log cc)"
+expect "chain mode 1: light chain" "flock -n ~/gpu/.gate true && flock -n -o ~/gpu/.gpu flock -n -s -o ~/gpu/.lock" "$(GPU_ADAPTIVE=1 cc)"
+# The real locks, in the scratch home: does the chain start while a suite / another light job / an exclusive job runs?
+lt() { # <mode> -> "started" or "refused"
+	chain=$(GPU_ADAPTIVE=$1 cc); HOME=$home bash -c "$(sed 's#~/#$HOME/#g' <<<"$chain") true" 2>/dev/null && echo started || echo refused; }
+hold suite.1.lock; : > "$home/gpu/.lock"; : > "$home/gpu/.gate"
+( exec 3>>"$home/gpu/.lock"; flock -s 3; exec sleep 300 ) & holders+=($!); sleep 0.2   # a running suite holds .lock shared
+expect "mode 1: a light job starts beside a running suite" "started" "$(lt 1)"
+expect "mode 0: the exclusive chain refuses beside a running suite" "refused" "$(lt 0)"
+hold .gpu
+expect "mode 1: a second light job refuses" "refused" "$(lt 1)"
+release; rm -f "$home/gpu/.gpu"
+( exec 3>>"$home/gpu/.lock"; flock 3; exec sleep 300 ) & holders+=($!); sleep 0.2       # an exclusive job runs
+expect "mode 1: refuses while an exclusive job runs" "refused" "$(lt 1)"
+release
+hold .gate
+expect "mode 1: refuses while an exclusive job waits at the gate" "refused" "$(lt 1)"
+release
+expect "mode 1: idle box" "started" "$(lt 1)"
+hold .gpu
+expect "real-time suite does not start beside a light job" "BUSY a light GPU job" "$(HOME=$home GPU_MIN_DISK_GB=0 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=0 bash "$snip" proj 2 1 6 me 0 600 game 0 4 1 1 30 true 2>&1)"
+expect "a normal suite starts beside a light job" "START slot=" "$(run 1 1)"
+release
+
 # util_sample.sh: two runs, the second has a CPU %; 12 tab-separated fields.
 UTIL_DIR=$home/u bash "$here/tools/util_sample.sh"; UTIL_DIR=$home/u bash "$here/tools/util_sample.sh"
 last=$(tail -n 1 "$home/u/util.tsv")

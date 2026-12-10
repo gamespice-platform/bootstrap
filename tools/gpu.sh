@@ -701,6 +701,20 @@ ensure_xorg() {
 	"${SSHQ[@]}" "sudo -n systemctl reset-failed gpu-xorg 2>/dev/null; sudo -n systemd-run -q --unit=gpu-xorg /usr/bin/Xorg :90 -config $REMOTE_HOME/gpu/xorg-headless.conf -noreset -nolisten tcp -ac -novtswitch -sharevts -logfile /tmp/xorg90.log && sleep 4 && systemctl is-active -q gpu-xorg" || { echo "gpu.sh: could not start Xorg :90 on $BOX (see /tmp/xorg90.log there)" >&2; return 1; }
 }
 
+# Light exclusive jobs (2026-12-10, gpu-adaptive-admission-1; the cdp Chrome). They need the GPU to themselves, not the box:
+# the headless suites use no GPU and the CPU headroom is adaptive admission's business. In adaptive mode 1 such a job takes
+# ~/gpu/.gpu exclusively (a second light job refuses) and ~/gpu/.lock SHARED, as a suite does, instead of .gate + .lock
+# exclusive, which zeroed every suite slot (staging02: 0/8 free at GPU 0%, one Chrome). It still refuses while a waiting
+# exclusive job holds .gate or a running one holds .lock (a bake or frame timing needs the whole box), and real-time suites
+# do not start beside it (REMOTE_SUITE). Modes 0 and log keep the old chain. Prints the remote flock prefix.
+cdp_lock_chain() {
+	if [[ $(adapt_mode) == 1 ]]; then
+		echo 'flock -n ~/gpu/.gate true && flock -n -o ~/gpu/.gpu flock -n -s -o ~/gpu/.lock'
+	else
+		echo 'flock -n -o ~/gpu/.gate flock -n -o ~/gpu/.lock'
+	fi
+}
+
 # excl <function> [args]: pick_box, then run the function (which uses remote_locked). When
 # the box did not free up within GPU_GATE_WAIT (default 300 s), the gate is released, and
 # after GPU_GATE_BACKOFF (60 s) the box is picked again, since another may be free by then;
@@ -732,14 +746,16 @@ excl() {
 # reader/writer pair: suites and shots hold ~/gpu/.lock shared, so an exclusive job waits out
 # every one of them (a suite runs up to 90 minutes), while ~/gpu/.gate, which it takes first,
 # only keeps new suites out. Score = suites running + 100 if another exclusive job is waiting
-# + 1000 if one is running.
+# + 1000 if one is running. box_excl_score 1 scores a light job (cdp_lock_chain): suites do not count there.
 box_excl_score() {
 	"${SSHQ[@]}" "bash -c $(printf '%q' 'cd ~/gpu 2>/dev/null || { echo "0 0"; exit 0; }
 busy=0; sc=0
 for n in $(seq 1 "$1"); do exec {f}>>"suite.$n.lock"; flock -n "$f" || busy=$((busy+1)); exec {f}>&-; done
 exec 9>>.lock; flock -n -s 9 || sc=$((sc+1000))
 flock -n .gate true || sc=$((sc+100))
-echo "$((sc+busy)) $busy"') _ $SCAN_SLOTS" 2>/dev/null
+# A light job (cdp, adaptive mode 1) shares the box with suites: they do not count, another light job does.
+if [ "$2" = 1 ]; then exec 8>>.gpu; flock -n 8 || sc=$((sc+1000)); echo "$sc $busy"; exit 0; fi
+echo "$((sc+busy)) $busy"') _ $SCAN_SLOTS ${1:-0}" 2>/dev/null
 }
 
 # Picks the box an exclusive job (run, exec, browser-shot) queues on: GPU_BOX if set, else the
@@ -1472,6 +1488,7 @@ if [ "$rt" = 1 ]; then
 	for n in $(seq 1 "$rt_max"); do exec 6>>"rt.$n.lock"; if flock -n 6; then got=$n; break; fi; exec 6>/dev/null; done
 	[ -n "$got" ] || { echo "BUSY $rt_max real-time suites already run here"; exit 0; }
 	[ "$busy" -lt "$rt_busy" ] || { echo "BUSY $busy jobs run here; a real-time suite starts below $rt_busy"; exit 0; }
+	exec 4>>.gpu; flock -n 4 || { echo "BUSY a light GPU job (Chrome) runs here; a real-time suite waits"; exit 0; }; exec 4>&-
 elif [ "$busy" -ge "$rt_busy" ]; then
 	for n in $(seq 1 "$rt_max"); do exec {g}>>"rt.$n.lock"; if ! flock -n "$g"; then exec {g}>&-; echo "BUSY a real-time suite runs here; at most $rt_busy jobs beside it"; exit 0; fi; exec {g}>&-; done
 fi
@@ -2972,7 +2989,7 @@ case "${1:-}" in
 		# tail and ssh running, so the tunnel (and the lock) outlived it.
 		trap 'pkill -P $$ 2>/dev/null' EXIT INT TERM
 		tail -f /dev/null | ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -L "$port:127.0.0.1:$port" ${GPU_CDP_SERVE:+-R "$GPU_CDP_SERVE:127.0.0.1:$GPU_CDP_SERVE"} "$HOST" \
-			"flock -n -o ~/gpu/.gate flock -n -o ~/gpu/.lock bash -c 'rm -rf /tmp/gpu-chrome-cdp; google-chrome $CHROME_COMMON $CHROME_GPU_FLAGS \
+			"$(cdp_lock_chain) bash -c 'rm -rf /tmp/gpu-chrome-cdp; google-chrome $CHROME_COMMON $CHROME_GPU_FLAGS \
 			--user-data-dir=/tmp/gpu-chrome-cdp --remote-debugging-address=127.0.0.1 --remote-debugging-port=$port about:blank \
 			>/dev/null 2>&1 & c=\$!; cat >/dev/null; kill \$c; wait \$c' || echo 'gpu.sh: $BOX_DESC is busy (lock held); ./gpu.sh status' >&2" &
 		wait
@@ -3009,7 +3026,7 @@ case "${1:-}" in
 			for b in ${GPU_BOX:-${GPU_EXCL_BOXES:-staging02 staging}}; do
 				set_box "$b"
 				score=
-				read -r score _ < <(box_excl_score) || true
+				read -r score _ < <(box_excl_score "$([[ $(adapt_mode) == 1 ]] && echo 1 || echo 0)") || true
 				[[ -n $score ]] || continue
 				# The gate this command holds adds 100 to that box's score.
 				[[ -n $gpid && $b == "$gbox" ]] && score=$((score - 100))
