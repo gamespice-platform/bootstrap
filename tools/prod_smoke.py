@@ -42,6 +42,18 @@ DEFAULT_GAMES = ("game-fatal-contact game-airdrift game-zombie-zone zombie-zone-
 FIXISH = re.compile(r"\b(fix(es|ed)?|no longer|repair(ed)?|regression|crash(es)?|stall(s|ed)?|broken)\b", re.I)
 
 
+# A pin bump (the fix lives in the addon, whose own release and the lock-floor check cover it) is not a game fix left unshipped.
+PINBUMP = re.compile(r"^(re)?pin(s|ned)?\b|^bump\b", re.I)
+
+# Paths that never reach the published pack: CI, docs, tests, tools, examples, readmes, perf baselines.
+NOSHIP = re.compile(r"^(\.github/|\.forgejo/|docs?/|tests?/|tools?/|examples/|ci/|screenshots/|images/|\.gitignore$|[^/]*\.md$|.*\.uid$)", re.I)
+
+
+def ships(files):
+    """True when a commit touches at least one file that goes into the published pack."""
+    return any(f and not NOSHIP.search(f) for f in files)
+
+
 # Subjects of commits that change no shipped file (tooling, docs, ratchets): never count as an unshipped fix.
 TOOLING = re.compile(r"^(perf_budget|ratchet|ci|docs?|tests?|tools?|readme|nightly)\b\s*[:(]", re.I)
 
@@ -53,10 +65,11 @@ def registry(path=None):
 def scan_text(text, reg):
     """List of (incident id, line) hits for one console log."""
     hits = []
+    ignores = [(re.compile(i["pattern"], re.I), set(i.get("for") or [])) for i in reg.get("ignore", [])]
     for inc in reg["incidents"]:
         rx = re.compile(inc["pattern"], re.I)
         for line in text.splitlines():
-            if rx.search(line):
+            if rx.search(line) and not any(ir.search(line) and inc["id"] in ids for ir, ids in ignores):
                 hits.append((inc["id"], line.strip()[:200]))
                 break
     ld = reg.get("loading") or {}
@@ -110,6 +123,19 @@ def git(root, repo, *args):
     return subprocess.run(["git", "-C", os.path.join(root, repo), *args], capture_output=True, text=True)
 
 
+def late_fixes(log, now, fix_days):
+    """Subjects of fix commits older than fix_days that touch a shipped file (log: git log --name-only --format=@@%ct<TAB>%s)."""
+    out = []
+    for block in log.split("@@")[1:]:
+        head, *files = block.splitlines()
+        if "\t" not in head:
+            continue
+        t, subj = head.split("\t", 1)
+        if FIXISH.search(subj) and not TOOLING.search(subj) and not PINBUMP.search(subj) and ships(files) and now - float(t) > fix_days * 86400:
+            out.append(subj)
+    return out
+
+
 def cmd_pins(a):
     state = json.load(open(a.state)) if os.path.exists(a.state) else {}
     games = a.games.split(",") if a.games else DEFAULT_GAMES
@@ -131,12 +157,11 @@ def cmd_pins(a):
         # The publish time is the truth: a git tag of the same number can be cut LATER and hold newer commits
         # (Playlot: CDN 0.1.38 went out 2026-11-23, tag v0.1.38 contains the 11-25 fix). Tag only when no time.
         ts = published_ts(info)
-        r = git(a.root, g, "log", f"--since=@{int(ts)}", "origin/main", "--format=%ct%x09%s") if ts else git(a.root, g, "log", f"v{v}..origin/main", "--format=%ct%x09%s")
+        r = git(a.root, g, "log", f"--since=@{int(ts)}", "origin/main", "--name-only", "--format=@@%ct%x09%s") if ts else git(a.root, g, "log", f"v{v}..origin/main", "--name-only", "--format=@@%ct%x09%s")
         if r.returncode != 0:
             print(f"note {g}: no publish time, no tag v{v} or no checkout in {a.root}, fix freshness not checked"); continue
         now = float(subprocess.run(["date", "+%s"], capture_output=True, text=True).stdout)
-        late = [s for t, s in (l.split("\t", 1) for l in r.stdout.splitlines() if "\t" in l)
-                if FIXISH.search(s) and not TOOLING.search(s) and now - float(t) > a.fix_days * 86400]
+        late = late_fixes(r.stdout, now, a.fix_days)
         if late:
             print(f"RED {g}: served {v}, but main holds {len(late)} fix commit(s) older than {a.fix_days} d that never shipped, e.g. '{late[0][:80]}'"); red += 1
     if a.update and not red:

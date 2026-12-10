@@ -27,5 +27,13 @@
      "sample": "6.1 [error] Parse Error: Identifier \"AirdriftMapErrorCover\" not declared in the current scope.",
      "lesson": "2026-12-10 release deadlock: the server-deploy candidate smoke (8727507) cannot PASS while 0.1.46 is live, and v0.1.47 cannot publish until a server tag newer than v0.1.193 exists, because its Release resolved addons at their main heads (gs_player_char 86, untagged). latest.json never moves backwards; the only documented way back is deleting the bad version on the site (tombstone, files purged, not reversible). A pack fix must be releasable against the newest RELEASED server lock, else a live parse error blocks every shell release."}
   ],
+  "ignore": [
+    {"id": "pointer-lock-gesture", "for": ["script-broken"], "pattern": "A user gesture is required to request Pointer Lock",
+     "why": "The headless browser never clicks, so Chrome refuses the pointer lock a game asks for at start: the page is fine (Playlot, 2026-12-08). Only this exact refusal is ignored; every other [pageerror] stays red.",
+     "sample": "87.2 [pageerror] A user gesture is required to request Pointer Lock."},
+    {"id": "mount-info-line", "for": ["pack-404"], "pattern": "cloud\\.mount mounted build_ms=",
+     "why": "A mount that succeeded cannot be a 404, but its timings and counts (files=404, uids_ms=410) matched the status-code pattern (prop-hunt, 2026-12-08).",
+     "sample": "25.3 [log] inf cloud.mount mounted build_ms=76 files=404 uids_ms=410 content=gamemann/mg-prop-hunt@1.0.4"}
+  ],
   "loading": {"stuck": "Loading the map", "loaded": "world built|world drawn|map changed|map loaded|map began|round began|round begun|mountain is ready"}
 }

@@ -56,6 +56,41 @@ class Smoke(unittest.TestCase):
         self.assertTrue(ps.TOOLING.search("ratchet: drop baseline entries now fixed"))
         self.assertFalse(ps.TOOLING.search("Solo maps download when picked; web map switch no longer stalls"))
 
+    def test_pointer_lock_refusal_is_not_red(self):
+        log = "87.2 [pageerror] A user gesture is required to request Pointer Lock.\n"
+        self.assertEqual(ps.scan_text(log, self.reg), [])
+
+    def test_real_pageerror_still_red(self):
+        for line in ("2.2 [pageerror] RuntimeError: unreachable", "2.2 [pageerror] A user gesture is required to play audio",
+                     "2.2 [pageerror] Pointer Lock failed: RuntimeError: unreachable"):
+            self.assertIn("script-broken", [i for i, _ in ps.scan_text(line + "\n", self.reg)], line)
+        # an ignored line does not hide a real one next to it
+        both = "1.0 [pageerror] A user gesture is required to request Pointer Lock.\n2.0 [error] Parse Error: x\n"
+        self.assertIn("script-broken", [i for i, _ in ps.scan_text(both, self.reg)])
+
+    def test_mount_info_line_is_not_a_404(self):
+        ok = "25.3 [log] inf cloud.mount mounted build_ms=76 files=404 uids_ms=410 content=gamemann/mg-prop-hunt@1.0.4\n"
+        self.assertEqual(ps.scan_text(ok, self.reg), [])
+
+    def test_real_404_still_red(self):
+        for line in ("3.1 [error] GET https://content.gamespice.net/content/gamemann/x/1.0.4/manifest.json 404",
+                     "3.1 [error] cloud.mount failed: content=gamemann/x@1.0.4 http 404",
+                     "3.1 [error] cloud.mount mounted nothing; pack manifest 410"):
+            self.assertIn("pack-404", [i for i, _ in ps.scan_text(line + "\n", self.reg)], line)
+
+    def test_late_fixes_ignore_pins_and_unshipped_files_only(self):
+        old = 1000.0
+        log = ("@@%d\tPin gs-sim v0.2.44 (contacts table fix)\n\ncontent.lock.json\n"
+               "@@%d\tFix CI: regenerate the workflow\n\n.github/workflows/ci.yml\ntools/x.sh\n"
+               "@@%d\theadless_net: fixed wait\n\nexamples/headless_net.gd\n"
+               "@@%d\tFix the stall on map switch\n\ngame/zz_map.gd\nREADME.md\n") % (old, old, old, old)
+        self.assertEqual(ps.late_fixes(log, old + 10 * 86400, 3), ["Fix the stall on map switch"])
+        self.assertEqual(ps.late_fixes(log, old + 86400, 3), [])  # younger than fix_days
+
+    def test_shipped_fix_in_game_code_is_red(self):
+        log = "@@1000\tcrash on respawn fixed\n\ngame/player.gd\n"
+        self.assertEqual(len(ps.late_fixes(log, 1000 + 9 * 86400, 3)), 1)
+
     def test_state_is_repo_tracked(self):
         self.assertTrue(os.path.exists(os.path.join(os.path.dirname(__file__), "prod_known_good.json")))
 
