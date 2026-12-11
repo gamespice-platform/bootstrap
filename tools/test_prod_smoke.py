@@ -100,6 +100,21 @@ class Smoke(unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         self.assertIn("--expect", out.stdout)
 
+    def test_reached_through_a_linked_sibling(self):
+        # publish_pack's form: <link to gs-cloud>/../gs-bootstrap/tools/prod_smoke.py, the link living elsewhere
+        import subprocess, tempfile
+        me = os.path.dirname(os.path.realpath(__file__))
+        with tempfile.TemporaryDirectory() as d:
+            real, wt = os.path.join(d, "real"), os.path.join(d, "wt")
+            os.makedirs(os.path.join(real, "gs-cloud", "tools")); os.makedirs(wt)
+            os.symlink(os.path.dirname(me), os.path.join(real, "gs-bootstrap"))
+            os.symlink(os.path.join(real, "gs-cloud"), os.path.join(wt, "gs-cloud"))
+            log = os.path.join(d, "empty.log"); open(log, "w").close()
+            path = os.path.join(wt, "gs-cloud", "..", "gs-bootstrap", "tools", "prod_smoke.py")
+            out = subprocess.run([sys.executable, path, "scan", log], capture_output=True, text=True)
+        self.assertNotIn("FileNotFoundError", out.stderr)
+        self.assertEqual(out.returncode, 0, out.stderr[-400:])
+
     def test_gate_red_when_cdn_serves_another_version(self):
         orig = ps.served
         ps.served = lambda repo: "0.0.1"

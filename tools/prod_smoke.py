@@ -30,7 +30,10 @@ Exit 0 green, 1 red, 2 usage. Tests: tools/test_prod_smoke.py.
 """
 import argparse, time, json, os, re, subprocess, sys, urllib.request, glob
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# realpath, not abspath: publish_pack calls this as <gs-cloud>/../gs-bootstrap/tools/prod_smoke.py, and when
+# <gs-cloud> is a link (~/wt/gs-cloud) abspath folds the ".." lexically onto a directory that does not exist, so
+# prod_incidents.json was "missing" after every hv publish (FC 0.1.110, 2026-12-10).
+HERE = os.path.dirname(os.path.realpath(__file__))
 ORIGIN = os.environ.get("CONTENT_ORIGIN", "https://content.gamespice.net")
 OWNER = os.environ.get("CONTENT_OWNER", "gamemann")
 DEFAULT_GAMES = ("game-fatal-contact game-airdrift game-zombie-zone zombie-zone-maps game-playlot playlot-maps "
