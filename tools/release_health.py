@@ -352,6 +352,8 @@ def check_superseded(a, slug, d, run, job, step, yml, sslug):
         addons = compat_addons(r.stdout)
         lock = clf.parse_lock(clf.git(os.path.join(a.root, SERVER), "show", "%s:addons.lock" % stag) or "")
         needs = {}
+        # gs_requires lowers a derived level to the candidate's requires.floor.json (FC asked gs_map 41, not main's 51)
+        floors = {k: v for k, v in clf.needs_at(d, sha).items() if v}
         for ad in addons:  # what a Release cut now would ask: resolve-deps clones each addon's main, gs_requires reads its LEVEL
             repo = clf.repo_of(ad, lock)
             rd = os.path.join(a.root, repo) if repo else None
@@ -360,7 +362,7 @@ def check_superseded(a, slug, d, run, job, step, yml, sslug):
             lv = clf.level_at(rd, "origin/main", ad) if rd and os.path.isdir(rd) else None
             if lv is None:
                 ev.append("  cannot read %s's LEVEL at its origin/main (repo %s)" % (ad, repo)); needs = {}; break
-            needs[ad] = lv
+            needs[ad] = min(lv, floors[ad]) if ad in floors else lv
         m = re.search(r"gamespice-platform/ci/\.github/workflows/release\.yml@(v[\d.]+)", yml or "")
         if needs and m:
             import tempfile
@@ -371,7 +373,7 @@ def check_superseded(a, slug, d, run, job, step, yml, sslug):
                 sc = os.path.join(t, "scripts", "server-compat.sh")
                 req = os.path.join(t, "requires.json")
                 json.dump({"addons": needs}, open(req, "w"))
-                ev.append("  requires (addons the red run judged, LEVEL at their origin/main now): %s" % json.dumps(needs, sort_keys=True))
+                ev.append("  requires (addons the red run judged, LEVEL at their origin/main now, lowered by the floor): %s" % json.dumps(needs, sort_keys=True))
                 if os.path.isfile(sc):
                     c = subprocess.run(["bash", sc, req, "--server-ref", stag], capture_output=True, text=True, timeout=300)
                     compat_rc = c.returncode

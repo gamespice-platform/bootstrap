@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for check_lock_floors.py on throwaway git repos: a floor at the newest tag or at main above the lock is red,
-a floor at the lock's level is green, an addon the lock lacks is red. Run: python3 tools/test_check_lock_floors.py"""
+a floor at the lock's level is green, an addon the lock lacks is red, and an addon linked with no floor is judged
+at its origin/main LEVEL as the Release asks. Run: python3 tools/test_check_lock_floors.py"""
 import os, subprocess, sys, tempfile, unittest, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_lock_floors as c
@@ -52,6 +53,34 @@ class T(unittest.TestCase):
     def test_addon_not_in_lock(self):
         rc, out = self.run_check(61, 61, lock_has=False)
         self.assertEqual(rc, 1); self.assertIn("no such addon", out)
+
+    def run_linked(self, files, main_level=62, lock_level=61):
+        """gs-bot tagged v0.1.46 at lock_level, its origin/main at main_level; game-x links addons/gs_bot via .gitignore."""
+        with tempfile.TemporaryDirectory() as root:
+            b = repo(root, "gs-bot", api(lock_level), "v0.1.46")
+            open(os.path.join(b, "addons/gs_bot/gs_bot_api.gd"), "w").write("const LEVEL := %d\n" % main_level)
+            sh(b, "commit", "-qam", "up", "--allow-empty"); sh(b, "update-ref", "refs/remotes/origin/main", "HEAD")
+            lock = os.path.join(root, "addons.lock")
+            open(lock, "w").write("gs-bot\tv0.1.46\n")
+            g = repo(root, "game-x", dict({".gitignore": "/addons/gs_bot\n/addons/gs_other\n"}, **files), "v0.1.1")
+            sh(g, "update-ref", "refs/remotes/origin/main", "HEAD")
+            import io, contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = c.check(root, lock_file=lock, fetch=False)
+            return rc, out.getvalue()
+
+    def test_linked_no_floor_main_above_lock(self):  # the Release asks main's LEVEL when no floor lowers it
+        rc, out = self.run_linked({})
+        self.assertEqual(rc, 1, out); self.assertIn("gs_bot level 62 (gs-bot origin/main, no floor) > lock gs-bot v0.1.46 (level 61)", out)
+
+    def test_linked_floor_lowers_main(self):
+        rc, out = self.run_linked({"requires.floor.json": json.dumps({"format": 1, "addons": {"gs_bot": 61}})})
+        self.assertEqual(rc, 0, out)
+
+    def test_linked_at_lock_level_and_unlocked_link_is_a_note(self):
+        rc, out = self.run_linked({}, main_level=61)
+        self.assertEqual(rc, 0, out); self.assertIn("links addons/gs_other, which addons.lock does not carry", out)
 
 
 if __name__ == "__main__":

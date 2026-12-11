@@ -7,14 +7,18 @@ A game release runs gs-ci's server-compat step against the newest gs-server-depl
 above the lock's level of that addon fails the Release (2026-12: gs_bot 62 vs lock v0.1.46 = 61, gs_menu 26 vs 25,
 gs_ui 31 vs 29). Nobody saw it until a Release went red, so this reads, per game, requires.floor.json and
 requires.uses.json AT THE NEWEST TAG (git show, the checkout's files never count) and at origin/main (the next release), takes each addon's level, and
-compares it with the LEVEL in <addon>_api.gd at the lock's tag of that addon. The lock is origin/main:addons.lock of
+compares it with the LEVEL in <addon>_api.gd at the lock's tag of that addon. An addon the game uses or links (its
+.gitignore `/addons/<name>` lines) with no floor is asked at the LEVEL of the addon's origin/main, as the Release does:
+resolve-deps clones each addon's default branch and gs_requires lowers that only by a floor (before 2026-12-10 an
+addon with no floor was never judged, so a game could go red at server-compat with this check green). The lock is origin/main:addons.lock of
 the gs-server-deploy checkout (what pack_ready.sh judges against), or --lock FILE.
-  FAIL  floor above the lock's level (names game, addon, floor, lock tag and level, and the newest addon tag's level).
+  FAIL  floor, or for an addon with no floor its origin/main LEVEL, above the lock's level (names game, addon, level,
+        lock tag and level, and the newest addon tag's level).
   FAIL  floor/uses names an addon the lock does not carry.
   SKIP  no checkout, no tag, no readable level (noted, never red: the checkouts are the box's, not the game's).
 Games: every game-* and mg-* checkout under --root (default: the parent of this repo), not the *-maps packs.
 Exit 0 green, 1 a game is above the lock, 2 usage / no lock. Wired into: prod_smoke.py release, session-start.sh,
-nightly. Tests: tests/test_check_lock_floors.sh.
+nightly. Tests: tools/test_check_lock_floors.py.
 """
 import argparse, glob, json, os, re, subprocess, sys
 
@@ -61,7 +65,10 @@ def parse_lock(text):
 
 
 def needs_at(game_dir, tag):
-    """{addon: floor level or None for a 'uses' entry} from the tag's requires.floor.json and requires.uses.json."""
+    """{addon: floor level, 0 for a 'uses' entry, None for an addon only the .gitignore links} at the ref.
+
+    A Release links every `/addons/<name>` line of the game's .gitignore (gs-ci resolve-deps.sh) at that addon's
+    default branch, and gs_requires asks for the LEVEL it was built against, lowered only by requires.floor.json."""
     need = {}
     for name in ("requires.floor.json", "requires.uses.json"):
         raw = git(game_dir, "show", "%s:%s" % (tag, name))
@@ -75,6 +82,8 @@ def needs_at(game_dir, tag):
             need[a] = max(need.get(a) or 0, int(lv))
         for a in j.get("uses") or []:
             need.setdefault(a, 0)
+    for a in re.findall(r"^/addons/([a-z0-9_]+)$", git(game_dir, "show", "%s:.gitignore" % tag) or "", re.M):
+        need.setdefault(a, None)
     return need
 
 
@@ -83,22 +92,35 @@ def judge(game, tag, need, lock, root):
     red, notes = [], []
     for a, want in sorted(need.items()):
         repo = repo_of(a, lock)
+        if repo is None and want is None:
+            notes.append("note %s %s: links addons/%s, which addons.lock does not carry" % (game, tag, a)); continue
         if repo is None:
             red.append("RED %s %s: asks %s%s, but addons.lock carries no such addon" % (game, tag, a, " level %d" % want if want else ""))
             continue
-        if not want:
-            continue
         d = os.path.join(root, repo)
         if not os.path.isdir(d):
-            notes.append("note %s: no checkout of %s to read its level" % (game, repo)); continue
+            if want:
+                notes.append("note %s: no checkout of %s to read its level" % (game, repo))
+            continue
+        what = "floor %d" % (want or 0)
+        if not want:
+            # No floor: the Release asks for the LEVEL at the addon's default branch (resolve-deps clones main).
+            if not git(d, "rev-parse", "-q", "--verify", "origin/main"):
+                notes.append("note %s: %s has no origin/main to read %s's level" % (game, repo, a)); continue
+            if not git(d, "ls-tree", "origin/main", "addons/%s/%s_api.gd" % (a, a)):
+                continue  # no API file: gs_requires derives nothing for it
+            want = level_at(d, "origin/main", a)
+            if want is None:
+                continue
+            what = "level %d (%s origin/main, no floor)" % (want, repo)
         have = level_at(d, lock[repo], a)
         if have is None:
             notes.append("note %s: %s %s holds no addons/%s" % (game, repo, lock[repo], a)); continue
         if want > have:
             nt = newest_tag(d)
             nl = level_at(d, nt, a) if nt else None
-            red.append("RED %s %s: %s floor %d > lock %s %s (level %d); newest tag %s has %s -> bump the lock" %
-                       (game, tag, a, want, repo, lock[repo], have, nt, nl))
+            red.append("RED %s %s: %s %s > lock %s %s (level %d); newest tag %s has %s -> bump the lock" %
+                       (game, tag, a, what, repo, lock[repo], have, nt, nl))
     return red, notes
 
 
