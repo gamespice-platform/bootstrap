@@ -675,9 +675,17 @@ run_release() {
 	[[ -n $scene ]] || { echo "gpu.sh: GPU_RELEASE=1 needs a res://...tscn scene argument" >&2; return 2; }
 	"${SSHQ[@]}" "mkdir -p ~/gpu/rel-tools"
 	rsync -az -e "$RSH" "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gpu-release-export.sh" "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gpu-release-presets.cfg" "$HOST:gpu/rel-tools/" || return
-	local out
+	local out tpl=()
+	# GPU_RELEASE_TEMPLATE=<local Linux release template>: export with it instead of the box's official one (gs-ci
+	# build-native-templates.sh's can compress images at runtime; check-native-compress.sh's probe tells them apart).
+	if [[ -n ${GPU_RELEASE_TEMPLATE:-} ]]; then
+		[[ -x $GPU_RELEASE_TEMPLATE ]] || { echo "gpu.sh: GPU_RELEASE_TEMPLATE $GPU_RELEASE_TEMPLATE is not an executable file" >&2; return 2; }
+		local tname; tname=tpl-$(sha1sum < "$GPU_RELEASE_TEMPLATE" | cut -c1-12).x86_64
+		rsync -az -e "$RSH" "$GPU_RELEASE_TEMPLATE" "$HOST:gpu/rel-tools/$tname" || return
+		tpl=("$REMOTE_HOME/gpu/rel-tools/$tname")
+	fi
 	# One key for every project: the export cache in ~/gpu/rel is shared and pruned to the newest 3.
-	out=$(remote_shared rel bash "$REMOTE_HOME/gpu/rel-tools/gpu-release-export.sh" "$project" "$scene" | tail -1) || return
+	out=$(remote_shared rel bash "$REMOTE_HOME/gpu/rel-tools/gpu-release-export.sh" "$project" "$scene" "${tpl[@]}" | tail -1) || return
 	[[ -n $out ]] || return 1
 	echo "gpu.sh: release export $out" >&2
 	remote_locked bash -c "cd $(printf '%q' "$out") && exec timeout -k 15 ${GPU_TIMEOUT:-1800} $(printf '%q ' "${xrun[@]}" ./game.x86_64 "${drv[@]}" "${args[@]}")"
