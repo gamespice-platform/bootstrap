@@ -127,7 +127,7 @@ foreach ($p in $doc.packs) {
                   Failed = @(); Abort = [hashtable]::Synchronized(@{ Stop = $false }) }
         $ctxs += $ctx
         foreach ($t in $todo) { $queue += @{ Ctx = $ctx; T = $t } }
-    } catch { Write-Host "FAILED $($p.id) $($p.version) $_ (lock $Lock)" -ForegroundColor Red; $bad++ }
+    } catch { if ("$_" -match '404') { $script:Stale404 = $true }; Write-Host "FAILED $($p.id) $($p.version) $_ (lock $Lock)" -ForegroundColor Red; $bad++ }
 }
 
 function Complete-Pack($ctx) {
@@ -199,4 +199,7 @@ if ($queue.Count) {
 }
 # A pack with nothing missing (stamp lost, files all present) is complete without any download.
 foreach ($ctx in $ctxs) { if (-not $ctx.Done -and $ctx.Pending -eq 0) { $bad += (Complete-Pack $ctx) } }
+if ($bad -gt 0 -and $script:Stale404) {
+    Write-Host "fetch_lock: a manifest 404 for a pinned version usually means this lock is OLD (the repo has since re-pinned): run  git -C '$lockDir' pull  (then re-run), instead of changing the CDN." -ForegroundColor Yellow
+}
 exit ([int]($bad -gt 0))
