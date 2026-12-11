@@ -996,39 +996,42 @@ PY
 #   used  = max(load1, cpu_pct x threads / 100) + cost x starts in the last GPU_ADAPT_RAMP_S (90 s: load1 lags a start)
 #   limit = threads x GPU_ADAPT_HI % (85), or GPU_ADAPT_LO % (70) while closed (hysteresis: a refusal closes the box,
 #           an admission under the low mark opens it again), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
+#           or VRAM used >= GPU_ADAPT_VRAM_MAX % (90; 2026-12-11, from util.tsv vram_used/vram_total)
 #   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
 # cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1
 # alone. It prints "<admit|refuse|static> <used> <limit> <threads> <reason>"; it returns 1 (static decides) when the box
 # cannot be sampled. <mode> (1 or log) names the hysteresis state file, so log mode never moves the live one.
 # GPU_FAKE_THREADS/LOAD/CPU/GPU/NOW stand in for the box in tests.
 adapt_sample() {
-	local thr load cpu=- gpu=- row t c g now
+	local thr load cpu=- gpu=- vram=- row t c g vu vt now
 	thr=${GPU_FAKE_THREADS:-$(nproc 2>/dev/null)}
 	load=${GPU_FAKE_LOAD:-$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)}
 	[[ $thr =~ ^[0-9]+$ && $thr -gt 0 && $load =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
-	if [ -n "${GPU_FAKE_CPU+x}" ]; then cpu=$GPU_FAKE_CPU gpu=${GPU_FAKE_GPU:--}
+	if [ -n "${GPU_FAKE_CPU+x}" ]; then cpu=$GPU_FAKE_CPU gpu=${GPU_FAKE_GPU:--} vram=${GPU_FAKE_VRAM:--}
 	else
 		row=$(tail -n 1 ~/gpu/util.tsv 2>/dev/null); now=${GPU_FAKE_NOW:-$(date +%s)}
 		if [ -n "$row" ]; then
-			read -r t _ _ _ c _ _ g _ <<<"$row"
-			[[ $t =~ ^[0-9]+$ ]] && (( now - t < 180 )) && { [[ $c =~ ^[0-9]+$ ]] && cpu=$c; [[ $g =~ ^[0-9]+$ ]] && gpu=$g; }
+			read -r t _ _ _ c _ _ g vu vt _ <<<"$row"
+			[[ $t =~ ^[0-9]+$ ]] && (( now - t < 180 )) && { [[ $c =~ ^[0-9]+$ ]] && cpu=$c; [[ $g =~ ^[0-9]+$ ]] && gpu=$g
+				[[ $vu =~ ^[0-9]+$ && $vt =~ ^[0-9]+$ ]] && (( vt > 0 )) && vram=$(( 100 * vu / vt )); }
 		fi
 	fi
-	echo "$thr $load $cpu $gpu"
+	echo "$thr $load $cpu $gpu $vram"
 }
 adapt_check() { # <cost> <mode 1|log>
-	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu now recent closed=0 st v
+	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram now recent closed=0 st v
 	s=$(adapt_sample) || { echo "static - - - no-sample"; return 1; }
-	read -r thr load cpu gpu <<<"$s"
+	read -r thr load cpu gpu vram <<<"$s"
 	now=${GPU_FAKE_NOW:-$(date +%s)}
 	st=~/gpu/adapt.$mode.closed
 	[ -e "$st" ] && closed=1
 	recent=$(awk -v n="$now" -v r="${GPU_ADAPT_RAMP_S:-90}" '$1 > n - r' ~/gpu/adapt.starts 2>/dev/null | wc -l)
-	v=$(awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v cost="$cost" -v recent="$recent" -v closed="$closed" \
-		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-70}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" 'BEGIN {
+	v=$(awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" \
+		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-70}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" -v vmax="${GPU_ADAPT_VRAM_MAX:-90}" 'BEGIN {
 		used = ld + 0; if (cpu != "-" && cpu * thr / 100 > used) used = cpu * thr / 100
 		used += cost * recent; lim = thr * (closed ? lo : hi) / 100
 		if (gpu != "-" && gpu + 0 >= gmax) { printf "refuse %.1f %.1f %d gpu=%s%%", used, lim, thr, gpu; exit }
+		if (vram != "-" && vram + 0 >= vmax) { printf "refuse %.1f %.1f %d vram=%s%%", used, lim, thr, vram; exit }
 		if (used + cost <= lim) printf "admit %.1f %.1f %d %s", used, lim, thr, (closed ? "reopened" : "headroom")
 		else printf "refuse %.1f %.1f %d %s", used, lim, thr, (closed ? "closed" : "cpu") }')
 	case $v in refuse*) : > "$st" 2>/dev/null ;; admit*) rm -f "$st" ;; *) echo "static - - - no-verdict"; return 1 ;; esac
@@ -1036,9 +1039,9 @@ adapt_check() { # <cost> <mode 1|log>
 }
 # adapt_room <cost>: how many more jobs the CPU headroom takes now (no state change; capacity and status use it).
 adapt_room() {
-	local s thr load cpu gpu
+	local s thr load cpu gpu vram
 	s=$(adapt_sample) || return 1
-	read -r thr load cpu gpu <<<"$s"
+	read -r thr load cpu gpu vram <<<"$s"
 	awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v cost="${1:-1}" -v hi="${GPU_ADAPT_HI:-85}" 'BEGIN {
 		used = ld + 0; if (cpu != "-" && cpu * thr / 100 > used) used = cpu * thr / 100
 		r = int((thr * hi / 100 - used) / cost); print (r > 0 ? r : 0) }'
