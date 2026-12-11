@@ -26,6 +26,7 @@
 #   ./bootstrap.sh --with-maps           also clone and link the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB, 187 maps); by default they are left out, the game fetches a map's pack when it is picked (GS_FETCH_MAPS=1). Needed for map editing and the offline map suites
 #   ./bootstrap.sh --import              import every game headless (the editor can crash on a first import); --only narrows it
 #   ./bootstrap.sh --get-godot          download the latest stable Godot into .godot-bin beside this script; with --import, a selection or --discard-generated it carries on (sync, link, then import)
+#   ./bootstrap.sh --insecure            skip TLS certificate checks for the content fetch (same as GS_CDN_INSECURE=1; dev CDNs only, never prod)
 #   ./bootstrap.sh --discard-generated   when an update is blocked, restore every modified .import/.uid file and retry
 #   ./bootstrap.sh game-fatal-contact mg-wipeout    the same as --only (names, short forms, globs)
 #   ./bootstrap.sh --games fc,wipeout --addons gs-core   games and/or addons by kind
@@ -1914,6 +1915,7 @@ while [ $# -gt 0 ]; do
         --fetch-jobs) [ $# -ge 2 ] || { echo "${RED}$1 needs a number${OFF}" >&2; exit 2; }; export GS_FETCH_JOBS="$2"; shift ;;
         --fetch-jobs=*) export GS_FETCH_JOBS="${1#--fetch-jobs=}" ;;
         --discard-generated) DISCARD_GEN=1 ;;
+        --insecure) export GS_CDN_INSECURE=1 ;;   # skip TLS cert checks on the pack/lock fetch (dev CDN on a private CA); hashes still checked
         --get-godot) GET_GODOT=1 ;;
         --import)  DO_IMPORT=1 ;;
         --with-maps) export GS_FETCH_MAPS=1 ;;
