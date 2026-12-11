@@ -3,7 +3,7 @@
 
     tools/release_health.py stale  [--root DIR] [--hours 6] [--state FILE] [--nightly KEY] [--repos a,b] [--fetch]
     tools/release_health.py served [--root DIR] [--games a,b] [--no-fetch]
-    tools/release_health.py repo OWNER/REPO [--root DIR] [--fixes-red RUN_ID]      (what tag-gate.sh asks before a tag)
+    tools/release_health.py repo OWNER/REPO [--root DIR] [--fixes-red RUN_ID] [--sha SHA]   (what tag-gate.sh asks before a tag)
 
 Why (incident 2026-12-10, gs-bootstrap tools/prod_incidents.json "pack-release-red-2026-12"): fc-weapons v1.4.87 and
 v1.4.88, gs-server-deploy v0.1.192/193, Fatal Contact v0.1.109-112, Playlot, mg-* Releases sat red for up to 13 days.
@@ -25,7 +25,11 @@ repo    before tagging OWNER/REPO (tag-gate.sh): exit 1 when
           RED   the repo's newest Release run is red. Names the failing step and prints the tail of its log, because a
                 red Release is a prod incident and is never explained away as "stale server" unread. When the failing
                 step is NOT a server-compat/prod gate, --fixes-red RUN_ID (that exact run) lets a tag that fixes it go
-                ahead; a server-compat red is fixed in the server, never by another tag.
+                ahead; a server-compat red is fixed in the server, never by another tag, with ONE exception: a red at
+                "A released server can run this pack" is SUPERSEDED (printed with its evidence) when (a) that is the
+                failing step, (b) --sha (default origin/main) is newer than the red tag's commit, and (c) gs-ci's
+                server-compat.sh (the ref release.yml pins), run now with the addons the red run judged at their
+                origin/main LEVEL, passes against the newest GREEN gs-server-deploy Release. Every other red stays red.
           RED   the repo's Release judges against the released server (pack: true / server-compat), and
                 gs-server-deploy's newest tag's Release is not a success: the server those checks read is not live.
 Exit 0 green, 1 red, 2 usage. gh via GH_CMD (default "sudo -u core gh"). Tests: tools/test_release_health.py.
@@ -42,6 +46,8 @@ SERVER = "gs-server-deploy"
 # Packs prod loads from the CDN's latest.json (the shell carries no external addons): repo -> addon folders.
 CDN_PACKS = {"fc-weapons": ["fc_weapons", "arena_weapons"], "zee-gs-weapons": ["zee_weapons"]}  # gs-rename: keep
 SERVER_STEPS = re.compile(r"server.compat|released server|prod.gate|candidate smoke", re.I)
+# The one red a later tag may supersede: gs-ci release.yml's "A released server can run this pack" (server-compat.sh).
+COMPAT_STEP = re.compile(r"/ A released server can run this pack$")
 
 
 def gh_cmd():
@@ -273,13 +279,31 @@ def judges_server(release_yml):
     return bool(re.search(r"^\s*(pack|server-compat)\s*:\s*true\b", release_yml or "", re.M))
 
 
-def judge_repo(slug, run, step, fixes_red, uses_server, server_run):
-    """RED lines before tagging slug; pure. run/server_run: newest_run() dicts or None; step: failing step text."""
+def judge_superseded(step, red_sha, sha, newer, server_tag, compat_rc):
+    """(superseded?, evidence lines); pure. A red newest Release is superseded ONLY when (a) its failing step is the
+    released-server compat check, (b) the commit being tagged (sha) is a descendant of the red tag's commit and not it
+    (newer is git merge-base --is-ancestor red_sha sha), and (c) that compat check, run now for sha against the
+    currently released server (server_tag, the newest green gs-server-deploy Release), exited 0 (compat_rc)."""
+    a = bool(COMPAT_STEP.search(step or ""))
+    b = bool(red_sha and sha and red_sha != sha and newer)
+    c = bool(server_tag) and compat_rc == 0
+    ev = ["  (a) failing step is the released-server compat check: %s ('%s')" % ("yes" if a else "no", step or "?"),
+          "  (b) %s is newer than the red tag's commit %s: %s" % ((sha or "?")[:12], (red_sha or "?")[:12], "yes" if b else "no"),
+          "  (c) compat for %s against the released server %s: %s" % ((sha or "?")[:12], server_tag or "(no green server Release)",
+                                                                  "pass" if c else "FAIL (rc %s)" % compat_rc)]
+    return a and b and c, ev
+
+
+def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=False):
+    """RED lines before tagging slug; pure. run/server_run: newest_run() dicts or None; step: failing step text.
+    superseded: judge_superseded() held for this red (only ever waives a released-server compat red)."""
     red = []
     if run and run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
         why = "RED %s: its newest Release (%s, run %d) is %s at '%s'. Read that log; a red Release on a tag is a prod incident" % (
             slug, run["tag"], run["id"], run["conclusion"], step or "?")
-        if SERVER_STEPS.search(step or ""):
+        if superseded and COMPAT_STEP.search(step or ""):
+            pass
+        elif SERVER_STEPS.search(step or ""):
             red.append(why + ". It failed against the released server: fix the server/lock and re-run it, another tag fails the same way")
         elif str(fixes_red) != str(run["id"]):
             red.append(why + ". If this tag fixes it, pass --fixes-red %d" % run["id"])
@@ -290,6 +314,76 @@ def judge_repo(slug, run, step, fixes_red, uses_server, server_run):
             red.append("RED %s: gs-server-deploy %s Release is %s (%s): this repo's Release judges against a server that never went live. "
                        "Fix the server release first" % (slug, server_run["tag"], server_run["conclusion"] or server_run["status"], server_run["url"]))
     return red
+
+
+def compat_addons(log):
+    """Addon dirs the red run's server-compat judged ('  ok    gs_combat 7 ...', '  FAIL  needs gs_weapon API level 77')."""
+    out = []
+    for l in (log or "").splitlines():
+        m = re.search(r"^(?:\S+Z )?\s*(?:ok\s+|FAIL\s+needs\s+)([a-z][a-z0-9_]*) ", l)
+        if m and m[1] not in out:
+            out.append(m[1])
+    return out
+
+
+def newest_green_server(sslug):
+    """Newest gs-server-deploy v* tag whose Release run succeeded: the server players are on now."""
+    runs = gh_json("repos/%s/actions/workflows/release.yml/runs?status=success&per_page=50" % sslug).get("workflow_runs") or []
+    tags = [r["head_branch"] for r in runs if re.fullmatch(r"v\d+\.\d+\.\d+", r.get("head_branch") or "")]
+    return max(tags, key=clf.vkey) if tags else None
+
+
+def check_superseded(a, slug, d, run, job, step, yml, sslug):
+    """Runs (b) and (c) for judge_superseded and prints the evidence; (superseded?, evidence lines)."""
+    ev, compat_rc, stag, red_sha, sha, newer = [], None, None, None, None, False
+    if d:
+        clf.git(d, "fetch", "-q", "--tags", "origin")
+        sha = (clf.git(d, "rev-parse", "--verify", (a.sha or "origin/main") + "^{commit}") or "").strip() or None
+        red_sha = (clf.git(d, "rev-list", "-n1", run["tag"]) or "").strip() or None
+        newer = bool(sha and red_sha) and subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", red_sha, sha]).returncode == 0
+    else:
+        ev.append("  no checkout of %s under %s: (b) and (c) cannot be read" % (slug, a.root))
+    try:
+        stag = newest_green_server(sslug)
+    except Exception as e:
+        ev.append("  cannot list %s Releases (%s)" % (sslug, str(e)[:80]))
+    if sha and newer and stag and job:
+        r = subprocess.run(gh_cmd() + ["api", "repos/%s/actions/jobs/%d/logs" % (slug, job)], capture_output=True, text=True)
+        addons = compat_addons(r.stdout)
+        lock = clf.parse_lock(clf.git(os.path.join(a.root, SERVER), "show", "%s:addons.lock" % stag) or "")
+        needs = {}
+        for ad in addons:  # what a Release cut now would ask: resolve-deps clones each addon's main, gs_requires reads its LEVEL
+            repo = clf.repo_of(ad, lock)
+            rd = os.path.join(a.root, repo) if repo else None
+            if rd and os.path.isdir(rd):
+                clf.git(rd, "fetch", "-q", "origin", "main")
+            lv = clf.level_at(rd, "origin/main", ad) if rd and os.path.isdir(rd) else None
+            if lv is None:
+                ev.append("  cannot read %s's LEVEL at its origin/main (repo %s)" % (ad, repo)); needs = {}; break
+            needs[ad] = lv
+        m = re.search(r"gamespice-platform/ci/\.github/workflows/release\.yml@(v[\d.]+)", yml or "")
+        if needs and m:
+            import tempfile
+            with tempfile.TemporaryDirectory() as t:
+                arch = subprocess.run(["git", "-C", os.path.join(a.root, "gs-ci"), "archive", m[1], "scripts/server-compat.sh"],
+                                      capture_output=True)
+                subprocess.run(["tar", "-x", "-C", t], input=arch.stdout)
+                sc = os.path.join(t, "scripts", "server-compat.sh")
+                req = os.path.join(t, "requires.json")
+                json.dump({"addons": needs}, open(req, "w"))
+                ev.append("  requires (addons the red run judged, LEVEL at their origin/main now): %s" % json.dumps(needs, sort_keys=True))
+                if os.path.isfile(sc):
+                    c = subprocess.run(["bash", sc, req, "--server-ref", stag], capture_output=True, text=True, timeout=300)
+                    compat_rc = c.returncode
+                    ev += ["  | " + l for l in (c.stdout + c.stderr).strip().splitlines()]
+                else:
+                    ev.append("  gs-ci %s has no scripts/server-compat.sh under %s" % (m[1], a.root))
+        elif needs:
+            ev.append("  release.yml pins no gamespice-platform/ci release.yml@vX: which compat check is unknown")
+        elif not addons:
+            ev.append("  the red run's log names no addon the compat check judged")
+    ok, lines = judge_superseded(step, red_sha, sha, newer, stag, compat_rc)
+    return ok, lines + ev
 
 
 def cmd_repo(a):
@@ -318,7 +412,15 @@ def cmd_repo(a):
             srun = newest_run(sslug, stag)
     except Exception as e:
         print("RED %s: cannot read Release state (%s); not tagging blind" % (slug, str(e)[:120])); return 1
-    red = judge_repo(slug, run, step, a.fixes_red, uses, srun)
+    sup = False
+    if run and run["conclusion"] not in (None, "success", "skipped") and COMPAT_STEP.search(step or ""):
+        sup, ev = check_superseded(a, slug, d, run, job, step, yml,
+                                   slug_of((clf.git(os.path.join(a.root, SERVER), "remote", "get-url", "origin") or "").strip())
+                                   or "gamespice-platform/server-deploy")
+        print("%s %s Release red at the released-server compat check; superseded by %s? %s" % (
+            slug, run["tag"], a.sha or "origin/main", "YES, all of (a)(b)(c) hold" if sup else "no"))
+        print("\n".join(ev))
+    red = judge_repo(slug, run, step, a.fixes_red, uses, srun, sup)
     if red and job:
         r = subprocess.run(gh_cmd() + ["api", "repos/%s/actions/jobs/%d/logs" % (slug, job)], capture_output=True, text=True)
         tail = [l for l in r.stdout.splitlines() if re.search(r"error|fail|refus|needs|RED", l, re.I)][-8:]
@@ -339,6 +441,7 @@ def main():
     s.add_argument("--quiet", action="store_true")
     v = sub.add_parser("served"); v.add_argument("--root", default=root); v.add_argument("--games"); v.add_argument("--no-fetch", action="store_true")
     r = sub.add_parser("repo"); r.add_argument("slug"); r.add_argument("--root", default=root); r.add_argument("--fixes-red")
+    r.add_argument("--sha", help="the commit being tagged (default origin/main); a released-server compat red is superseded only by a newer one")
     a = p.parse_args()
     return {"stale": cmd_stale, "served": cmd_served, "repo": cmd_repo}[a.cmd](a)
 

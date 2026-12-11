@@ -82,6 +82,43 @@ class Repo(unittest.TestCase):
     def test_green_is_green(self):
         self.assertEqual(rh.judge_repo("o/r", run("v1", "success", 2), "", None, True, self.GREEN_SERVER), [])
 
+    COMPAT = "release / release / A released server can run this pack"
+
+    def test_compat_red_superseded_only_when_a_b_c_hold(self):  # fc-weapons v1.4.88 vs server v0.1.193, main 4ab8cec
+        r = run("v1.4.88", "failure", 12, rid=48655596381)
+        ok, ev = rh.judge_superseded(self.COMPAT, "aaa", "bbb", True, "v0.1.194", 0)
+        self.assertTrue(ok)
+        self.assertEqual(len(ev), 3)
+        self.assertEqual(rh.judge_repo("zees-games/fc-weapons", r, self.COMPAT, None, True, self.GREEN_SERVER, ok), [])
+        for args in [("release / release / Build the artifact", "aaa", "bbb", True, "v0.1.194", 0),  # (a) another step
+                     (self.COMPAT, "aaa", "aaa", True, "v0.1.194", 0),       # (b) the red tag's own commit
+                     (self.COMPAT, "aaa", "bbb", False, "v0.1.194", 0),      # (b) not a descendant
+                     (self.COMPAT, None, "bbb", True, "v0.1.194", 0),        # (b) red tag unreadable
+                     (self.COMPAT, "aaa", "bbb", True, None, 0),             # (c) no green server Release
+                     (self.COMPAT, "aaa", "bbb", True, "v0.1.194", 1),       # (c) compat fails now
+                     (self.COMPAT, "aaa", "bbb", True, "v0.1.194", None)]:   # (c) compat never ran
+            self.assertFalse(rh.judge_superseded(*args)[0], args)
+
+    def test_superseded_never_waives_another_red(self):
+        for step in ("release / release / Build the artifact", "release / prod-gate / prod smoke",
+                     "release / release / server-compat floors"):
+            out = rh.judge_repo("o/r", run("v1", "failure", 30, rid=7), step, None, False, None, True)
+            self.assertEqual(len(out), 1, step)
+        out = rh.judge_repo("o/r", run("v1", "failure", 30, rid=7), self.COMPAT, None, False, None, False)
+        self.assertIn("another tag fails the same way", out[0])
+
+    def test_superseded_still_needs_a_green_server(self):
+        r = run("v1.4.88", "failure", 12, rid=48655596381)
+        out = rh.judge_repo("zees-games/fc-weapons", r, self.COMPAT, None, True, self.RED_SERVER, True)
+        self.assertEqual(len(out), 1)
+        self.assertIn("never went live", out[0])
+
+    def test_compat_addons_from_log(self):
+        log = ("2026-12-10T21:54:35.3967545Z checking 2 addon requirement(s) against x@v0.1.193\n"
+               "2026-12-10T21:54:35.3967545Z   ok    gs_combat 7 (server has 7, gs-combat v0.1.28)\n"
+               "2026-12-10T21:54:35.3967545Z   FAIL  needs gs_weapon API level 77; the server at v0.1.193 locks ...\n")
+        self.assertEqual(rh.compat_addons(log), ["gs_combat", "gs_weapon"])
+
     def test_judges_server(self):
         self.assertTrue(rh.judges_server("    with:\n      pack: true\n"))
         self.assertTrue(rh.judges_server("      server-compat: true\n"))
