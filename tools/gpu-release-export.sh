@@ -2,19 +2,22 @@
 # Runs ON a GPU box under gpu.sh's lock (gpu.sh run with GPU_RELEASE=1): export a release build of a synced project and print
 # its directory. A release template refuses a scene path on its command line, so the export's main scene is a dispatcher:
 # the sim host's child (user arg --sim_server) gets the project's own main scene, everything else gets the scene given.
-#   gpu-release-export.sh PROJECT SCENE      (PROJECT under ~/gpu/godot; SCENE like res://tools/perf_bench.tscn)
+#   gpu-release-export.sh PROJECT SCENE [TEMPLATE]   (PROJECT under ~/gpu/godot; SCENE like res://tools/perf_bench.tscn)
+# TEMPLATE (gpu.sh GPU_RELEASE_TEMPLATE): a Linux release template on this box to export with instead of the installed
+# official one, e.g. gs-ci build-native-templates.sh's, which can compress images at runtime. Part of the cache key.
 # The export is cached in ~/gpu/rel/PROJECT-KEY, KEY = hash of every file's path, size and mtime in the synced project
 # (rsync keeps mtimes, and the sync follows addon symlinks, so a changed addon or commit gives a new key); the newest 3 are kept.
 # Last line of stdout: the export directory (holding game.x86_64 and game.pck).
 set -euo pipefail
-project=$1 scene=$2
+project=$1 scene=$2 template=${3:-}
+[[ -z $template || -x $template ]] || { echo "gpu release: template $template is not an executable file" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 src=$HOME/gpu/godot/$project
 godot=$HOME/gpu/bin/godot
 base=$HOME/gpu/rel
 mkdir -p "$base"
 # "natives-2": exports from before runtime natives were bundled beside the executable must not be reused.
-key=$( { echo "$scene natives-2"; cd "$src" && find . -path ./.godot -prune -o -type f -printf '%p %s %T@\n' | LC_ALL=C sort; } | sha1sum | cut -c1-12)
+key=$( { echo "$scene natives-2"; [[ -z $template ]] || sha1sum < "$template"; cd "$src" && find . -path ./.godot -prune -o -type f -printf '%p %s %T@\n' | LC_ALL=C sort; } | sha1sum | cut -c1-12)
 out=$base/$project-$key
 if [[ -x $out/game.x86_64 ]]; then
 	echo "gpu release: cached export $out" >&2
@@ -44,6 +47,7 @@ script = ExtResource("1")
 TS
 sed -i 's|^run/main_scene=.*|run/main_scene="res://tools/release_dispatch.tscn"|' project.godot
 cp "$here/gpu-release-presets.cfg" export_presets.cfg
+[[ -z $template ]] || sed -i "s|^custom_template/release=.*|custom_template/release=\"$template\"|" export_presets.cfg
 tmp=$base/.tmp-$project-$$
 rm -rf "$tmp"; mkdir -p "$tmp"
 if ! timeout -k 20 1500 "$godot" --headless --path . --export-release "Linux bench" "$tmp/game.x86_64" > "$tmp/export.log" 2>&1 || [[ ! -x $tmp/game.x86_64 ]]; then
