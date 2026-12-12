@@ -9,6 +9,27 @@
 set -uo pipefail
 SLUG="${GS_BOOT_SLUG:?}"; SHA="${GS_BOOT_SHA:?}"; SERVER="${GS_BOOT_SERVER:?}"
 W="${GS_BOOT_WORK:-$HOME/scratch/pack-boot-$$}"; rm -rf "$W"; mkdir -p "$W"; cd "$W" || exit 90
+# a host without a zip binary (PH): a minimal `zip -q -r [-y] out paths...` on PATH
+if ! command -v zip >/dev/null 2>&1; then
+    mkdir -p "$W/shim"; cat > "$W/shim/zip" <<'PYEOF'
+#!/usr/bin/env python3
+import sys, os, zipfile, stat
+a = sys.argv[1:]; sym = "-y" in a; a = [x for x in a if not x.startswith("-")]
+out, paths = a[0], a[1:]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    def add(p):
+        if os.path.islink(p) and sym:
+            i = zipfile.ZipInfo(p); i.create_system = 3; i.external_attr = (stat.S_IFLNK | 0o777) << 16; z.writestr(i, os.readlink(p))
+        elif os.path.isdir(p):
+            for n in sorted(os.listdir(p)): add(os.path.join(p, n))
+        else: z.write(p, p)
+    for p in paths:
+        if p == ".":
+            for n in sorted(os.listdir(".")): add(n)
+        else: add(os.path.normpath(p))
+PYEOF
+    chmod +x "$W/shim/zip"; export PATH="$W/shim:$PATH"
+fi
 name="${SLUG#*/}"; url() { echo "https://${DEPS_TOKEN:+x-access-token:$DEPS_TOKEN@}github.com/$1.git"; }
 git clone -q "$(url "$SLUG")" project && git -C project checkout -q "$SHA" || { echo "cannot check out $SLUG@$SHA" >&2; exit 92; }
 # the game pins an older ci for the workflow; the check script comes from the newest ci tag that has the fix
