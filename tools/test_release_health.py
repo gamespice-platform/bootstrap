@@ -99,6 +99,30 @@ class Repo(unittest.TestCase):
                      (self.COMPAT, "aaa", "bbb", True, "v0.1.194", None)]:   # (c) compat never ran
             self.assertFalse(rh.judge_superseded(*args)[0], args)
 
+    BOOT = "release / release / The pack boots on a released server"
+
+    def test_boot_red_superseded_only_when_a_b_c_hold(self):  # game-fatal-contact v0.1.115, gs-ci v1.4.13 wrong-owner clone
+        r = run("v0.1.115", "failure", 12, rid=48884090992)
+        ok, ev = rh.judge_superseded(self.BOOT, "aaa", "bbb", True, "v0.1.195", 0)
+        self.assertTrue(ok)
+        self.assertIn("boots", ev[2])
+        self.assertEqual(rh.judge_repo("zees-games/game-fatal-contact", r, self.BOOT, None, True, self.GREEN_SERVER, ok), [])
+        for args in [(self.BOOT, "aaa", "aaa", True, "v0.1.195", 0),       # (b) the red tag's own commit
+                     (self.BOOT, "aaa", "bbb", False, "v0.1.195", 0),      # (b) not a descendant
+                     (self.BOOT, "aaa", "bbb", True, None, 0),             # (c) no green server Release
+                     (self.BOOT, "aaa", "bbb", True, "v0.1.195", 1),       # (c) the pack does not boot now
+                     (self.BOOT, "aaa", "bbb", True, "v0.1.195", None)]:   # (c) boot check never ran
+            self.assertFalse(rh.judge_superseded(*args)[0], args)
+        out = rh.judge_repo("zees-games/game-fatal-contact", r, self.BOOT, None, True, self.GREEN_SERVER, False)
+        self.assertEqual(len(out), 1)
+        self.assertIn("another tag fails the same way", out[0])
+
+    def test_run_boot_cmd(self):
+        self.assertIsNone(rh.run_boot_cmd(None, "o/r", "abc", "v1")[0])
+        rc, ev = rh.run_boot_cmd('test "$GS_BOOT_SHA $GS_BOOT_SERVER $GS_BOOT_SLUG" = "abc v1 o/r"; echo hi', "o/r", "abc", "v1")
+        self.assertEqual(rc, 0)
+        self.assertEqual(rh.run_boot_cmd("exit 3", "o/r", "abc", "v1")[0], 3)
+
     def test_superseded_never_waives_another_red(self):
         for step in ("release / release / Build the artifact", "release / prod-gate / prod smoke",
                      "release / release / server-compat floors"):

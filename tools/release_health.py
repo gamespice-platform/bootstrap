@@ -29,7 +29,10 @@ repo    before tagging OWNER/REPO (tag-gate.sh): exit 1 when
                 "A released server can run this pack" is SUPERSEDED (printed with its evidence) when (a) that is the
                 failing step, (b) --sha (default origin/main) is newer than the red tag's commit, and (c) gs-ci's
                 server-compat.sh (the ref release.yml pins), run now with the addons the red run judged at their
-                origin/main LEVEL, passes against the newest GREEN gs-server-deploy Release. Every other red stays red.
+                origin/main LEVEL, passes against the newest GREEN gs-server-deploy Release. A red at "The pack boots on a released
+                server" is superseded the same way, with (c) = --boot-cmd (check-pack-boot.sh built for the sha, run against
+                the newest GREEN server; tools/pack_boot_for_sha.sh) exiting 0; without --boot-cmd it stays red. Every other
+                red stays red.
           RED   the repo's Release judges against the released server (pack: true / server-compat), and
                 gs-server-deploy's newest tag's Release is not a success: the server those checks read is not live.
 Exit 0 green, 1 red, 2 usage. gh via GH_CMD (default "sudo -u core gh"). Tests: tools/test_release_health.py.
@@ -48,6 +51,10 @@ CDN_PACKS = {"fc-weapons": ["fc_weapons", "arena_weapons"], "zee-gs-weapons": ["
 SERVER_STEPS = re.compile(r"server.compat|released server|prod.gate|candidate smoke", re.I)
 # The one red a later tag may supersede: gs-ci release.yml's "A released server can run this pack" (server-compat.sh).
 COMPAT_STEP = re.compile(r"/ A released server can run this pack$")
+# The other: "The pack boots on a released server" (check-pack-boot.sh). It ran the same released server's addons, so a
+# red there caused by the gate's own clone/tooling (gs-ci v1.4.13, gs-radio/gs-trail cloned from the wrong owner) is
+# superseded the same way, but (c) is that script run now for the sha (--boot-cmd), never server-compat alone.
+BOOT_STEP = re.compile(r"/ The pack boots on a released server$")
 
 
 def gh_cmd():
@@ -279,17 +286,23 @@ def judges_server(release_yml):
     return bool(re.search(r"^\s*(pack|server-compat)\s*:\s*true\b", release_yml or "", re.M))
 
 
+def supersedable(step):
+    return bool(COMPAT_STEP.search(step or "") or BOOT_STEP.search(step or ""))
+
+
 def judge_superseded(step, red_sha, sha, newer, server_tag, compat_rc):
     """(superseded?, evidence lines); pure. A red newest Release is superseded ONLY when (a) its failing step is the
     released-server compat check, (b) the commit being tagged (sha) is a descendant of the red tag's commit and not it
     (newer is git merge-base --is-ancestor red_sha sha), and (c) that compat check, run now for sha against the
     currently released server (server_tag, the newest green gs-server-deploy Release), exited 0 (compat_rc)."""
-    a = bool(COMPAT_STEP.search(step or ""))
+    boot = bool(BOOT_STEP.search(step or ""))
+    a = bool(COMPAT_STEP.search(step or "")) or boot
+    what = "check-pack-boot.sh (the pack boots)" if boot else "compat"
     b = bool(red_sha and sha and red_sha != sha and newer)
     c = bool(server_tag) and compat_rc == 0
-    ev = ["  (a) failing step is the released-server compat check: %s ('%s')" % ("yes" if a else "no", step or "?"),
+    ev = ["  (a) failing step is the released-server compat/boot check: %s ('%s')" % ("yes" if a else "no", step or "?"),
           "  (b) %s is newer than the red tag's commit %s: %s" % ((sha or "?")[:12], (red_sha or "?")[:12], "yes" if b else "no"),
-          "  (c) compat for %s against the released server %s: %s" % ((sha or "?")[:12], server_tag or "(no green server Release)",
+          "  (c) %s for %s against the released server %s: %s" % (what, (sha or "?")[:12], server_tag or "(no green server Release)",
                                                                   "pass" if c else "FAIL (rc %s)" % compat_rc)]
     return a and b and c, ev
 
@@ -301,7 +314,7 @@ def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=F
     if run and run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
         why = "RED %s: its newest Release (%s, run %d) is %s at '%s'. Read that log; a red Release on a tag is a prod incident" % (
             slug, run["tag"], run["id"], run["conclusion"], step or "?")
-        if superseded and COMPAT_STEP.search(step or ""):
+        if superseded and supersedable(step):
             pass
         elif SERVER_STEPS.search(step or ""):
             red.append(why + ". It failed against the released server: fix the server/lock and re-run it, another tag fails the same way")
@@ -333,6 +346,20 @@ def newest_green_server(sslug):
     return max(tags, key=clf.vkey) if tags else None
 
 
+def run_boot_cmd(cmd, slug, sha, stag):
+    """(rc, evidence lines): the caller's boot check for sha against the released server stag. cmd runs through the shell
+    with GS_BOOT_SLUG / GS_BOOT_SHA / GS_BOOT_SERVER set; exit 0 = check-pack-boot.sh passed. No cmd = never ran (None)."""
+    if not cmd:
+        return None, ["  no --boot-cmd / RELEASE_HEALTH_BOOT_CMD: the boot check was not run for %s (see tools/pack_boot_for_sha.sh)" % (sha or "?")[:12]]
+    env = dict(os.environ, GS_BOOT_SLUG=slug, GS_BOOT_SHA=sha, GS_BOOT_SERVER=stag)
+    try:
+        c = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=3000, env=env)
+    except subprocess.TimeoutExpired:
+        return None, ["  boot command timed out"]
+    out = (c.stdout + c.stderr).strip().splitlines()
+    return c.returncode, ["  boot command rc %d, last lines:" % c.returncode] + ["  | " + l[:200] for l in out[-12:]]
+
+
 def check_superseded(a, slug, d, run, job, step, yml, sslug):
     """Runs (b) and (c) for judge_superseded and prints the evidence; (superseded?, evidence lines)."""
     ev, compat_rc, stag, red_sha, sha, newer = [], None, None, None, None, False
@@ -347,7 +374,10 @@ def check_superseded(a, slug, d, run, job, step, yml, sslug):
         stag = newest_green_server(sslug)
     except Exception as e:
         ev.append("  cannot list %s Releases (%s)" % (sslug, str(e)[:80]))
-    if sha and newer and stag and job:
+    if sha and newer and stag and BOOT_STEP.search(step or ""):
+        compat_rc, bev = run_boot_cmd(getattr(a, "boot_cmd", None) or os.environ.get("RELEASE_HEALTH_BOOT_CMD"), slug, sha, stag)
+        ev += bev
+    elif sha and newer and stag and job:
         r = subprocess.run(gh_cmd() + ["api", "repos/%s/actions/jobs/%d/logs" % (slug, job)], capture_output=True, text=True)
         addons = compat_addons(r.stdout)
         lock = clf.parse_lock(clf.git(os.path.join(a.root, SERVER), "show", "%s:addons.lock" % stag) or "")
@@ -415,7 +445,7 @@ def cmd_repo(a):
     except Exception as e:
         print("RED %s: cannot read Release state (%s); not tagging blind" % (slug, str(e)[:120])); return 1
     sup = False
-    if run and run["conclusion"] not in (None, "success", "skipped") and COMPAT_STEP.search(step or ""):
+    if run and run["conclusion"] not in (None, "success", "skipped") and supersedable(step):
         sup, ev = check_superseded(a, slug, d, run, job, step, yml,
                                    slug_of((clf.git(os.path.join(a.root, SERVER), "remote", "get-url", "origin") or "").strip())
                                    or "gamespice-platform/server-deploy")
@@ -443,6 +473,7 @@ def main():
     s.add_argument("--quiet", action="store_true")
     v = sub.add_parser("served"); v.add_argument("--root", default=root); v.add_argument("--games"); v.add_argument("--no-fetch", action="store_true")
     r = sub.add_parser("repo"); r.add_argument("slug"); r.add_argument("--root", default=root); r.add_argument("--fixes-red")
+    r.add_argument("--boot-cmd", help="shell command for a red at 'The pack boots on a released server': run with GS_BOOT_SLUG/GS_BOOT_SHA/GS_BOOT_SERVER, exit 0 = check-pack-boot.sh passes for the sha (env RELEASE_HEALTH_BOOT_CMD)")
     r.add_argument("--sha", help="the commit being tagged (default origin/main); a released-server compat red is superseded only by a newer one")
     a = p.parse_args()
     return {"stale": cmd_stale, "served": cmd_served, "repo": cmd_repo}[a.cmd](a)
