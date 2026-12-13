@@ -1283,12 +1283,34 @@ realtime_job() {
 	done
 	return 1
 }
+# staging02 (RTX 2070) is the preferred real-time / publish / blender box. When it does not answer (owner 2026-12-13:
+# staging02 is down, staging = staging01, the GTX 1660 Ti laptop, still is), those jobs go to the first box of
+# GPU_FALLBACK_BOXES (default "staging") that answers. A TCP probe of port 22, cached 60 s in ~/.cache/gpu-up.<box>.
+box_up() {
+	local b=$1 f="$HOME/.cache/gpu-up.$1" host
+	if [[ -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < 60 )); then [[ $(cat "$f") == 1 ]]; return; fi
+	case $b in staging) host=staging.deacon.internal;; staging02) host=staging02.deacon.internal;; *) return 0;; esac
+	mkdir -p "$HOME/.cache"
+	if timeout 4 bash -c "exec 3<>/dev/tcp/$host/22" 2>/dev/null; then echo 1 > "$f"; return 0; else echo 0 > "$f"; return 1; fi
+}
+# box_or_fallback <box...>: the boxes with every down one replaced by the first up fallback (no duplicates).
+box_or_fallback() {
+	local out=() b fb f
+	for b in "$@"; do
+		if box_up "$b"; then out+=("$b"); continue; fi
+		for fb in ${GPU_FALLBACK_BOXES:-staging}; do
+			[[ $fb == "$b" ]] && continue
+			box_up "$fb" && { echo "gpu.sh: $b does not answer; using $fb" >&2; out+=("$fb"); break; }
+		done
+	done
+	local seen=" "; for b in "${out[@]}"; do [[ $seen == *" $b "* ]] || { seen+="$b "; printf '%s ' "$b"; }; done; echo
+}
 # The boxes a suite job is offered to, in order (after offer_eligible). GPU_BOX, when set, pins the
 # job to exactly those boxes (it wins over GPU_SUITE_BOXES and the tool/real-time lists).
 suite_boxes() {
 	if [[ -n ${GPU_BOX:-} ]]; then echo "$GPU_BOX"
 	elif [[ ${UW_KIND:-} == tool ]]; then echo "${GPU_TOOL_BOXES:-ph}"
-	elif realtime_job; then echo "${GPU_REALTIME_BOXES:-staging02}"; else echo "${GPU_SUITE_BOXES:-ph staging02 staging}"; fi
+	elif realtime_job; then box_or_fallback ${GPU_REALTIME_BOXES:-staging02}; else echo "${GPU_SUITE_BOXES:-ph staging02 staging}"; fi
 }
 
 # The sibling repositories a project reads by a path outside itself (res://../gs-server-deploy/...,
@@ -2535,7 +2557,7 @@ publish_cmd() {
 		publish_host_addons_resolves "$PWD" || $fail "--host-addons matches linked addons by repo name, which the box's copy cannot; run with GPU_PUBLISH=0"
 		break
 	done
-	set_box "${GPU_PUBLISH_BOX:-staging02}"
+	set_box "$(box_or_fallback ${GPU_PUBLISH_BOX:-staging02})"
 	"${SSHQ[@]}" true 2>/dev/null || $fail "$BOX_DESC does not answer"
 	local rroot="$REMOTE_HOME/$REMOTE_ROOT" rhome=$REMOTE_HOME
 
@@ -2870,7 +2892,7 @@ case "${1:-}" in
 		# --pull ones copied back, at the same absolute path: put the .blend and the output there.
 		#   ./gpu.sh blender --stage ~/work/scene --pull ~/work/scene/out -- -b ~/work/scene/a.blend -o ~/work/scene/out/f_#### -f 1
 		shift
-		set_box "${GPU_BOX:-staging02}"
+		set_box "${GPU_BOX:-$(box_or_fallback staging02)}"
 		SHOT_STAGE=() SHOT_PULL=()
 		while [[ $# -gt 0 ]]; do
 			case $1 in
