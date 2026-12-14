@@ -20,6 +20,17 @@ git rev-parse --git-dir >/dev/null 2>&1 || { echo "perf_fresh: $PWD is not a git
 git fetch -q origin
 git reset -q --hard "$ref"
 git clean -qfd -e .godot -e addons -e maps/imported -e worlds -e worlds_dm
+# The bench refuses a tree that lacks a link its main checkout has (a different world). Mirror the main checkout's untracked top-level
+# symlinks (model-library, pbr-library, ...), which the clean above removes and git does not track.
+main=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
+if [[ $main != "$PWD" ]]; then
+	for l in "$main"/*; do
+		[[ -L $l ]] || continue
+		n=$(basename "$l")
+		git ls-files --error-unmatch "$n" >/dev/null 2>&1 && continue
+		[[ -e $n || -L $n ]] || ln -s "$(readlink -f "$l")" "$n"
+	done
+fi
 echo "perf_fresh: $(basename "$PWD") at $(git rev-parse --short=12 HEAD) ($ref)" >&2
 [[ -f tools/perf.sh ]] || { echo "perf_fresh: no tools/perf.sh at $ref" >&2; exit 3; }
 # The worktree has no addon links: hv links them (and the pinned natives) before it runs the game's own thin preset, which sends the bench to its GPU box.
