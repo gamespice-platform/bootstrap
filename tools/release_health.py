@@ -49,6 +49,9 @@ SERVER = "gs-server-deploy"
 # Packs prod loads from the CDN's latest.json (the shell carries no external addons): repo -> addon folders.
 CDN_PACKS = {"fc-weapons": ["fc_weapons", "arena_weapons"], "zee-gs-weapons": ["zee_weapons"]}  # gs-rename: keep
 SERVER_STEPS = re.compile(r"server.compat|released server|prod.gate|candidate smoke", re.I)
+# gs-server-deploy's own Release refuses a tag whose sha has no recorded candidate smoke. That is cured by tagging a sha
+# that has one (the tag's publish_gate re-checks it), so --fixes-red may clear it there and only there.
+SMOKE_STEP = re.compile(r"prod-gate / Candidate smoke")
 # The one red a later tag may supersede: gs-ci release.yml's "A released server can run this pack" (server-compat.sh).
 COMPAT_STEP = re.compile(r"/ A released server can run this pack$")
 # The other: "The pack boots on a released server" (check-pack-boot.sh). It ran the same released server's addons, so a
@@ -316,6 +319,8 @@ def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=F
             slug, run["tag"], run["id"], run["conclusion"], step or "?")
         if superseded and supersedable(step):
             pass
+        elif slug.endswith("server-deploy") and SMOKE_STEP.search(step or "") and str(fixes_red) == str(run["id"]):
+            pass  # the server's own Release refused for want of a recorded smoke; a tag on a smoked sha fixes it
         elif SERVER_STEPS.search(step or ""):
             red.append(why + ". It failed against the released server: fix the server/lock and re-run it, another tag fails the same way")
         elif str(fixes_red) != str(run["id"]):

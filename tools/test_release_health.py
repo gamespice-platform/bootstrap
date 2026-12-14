@@ -14,6 +14,13 @@ def run(tag, conclusion, age_h, status="completed", rid=48655596381):
 
 
 class Stale(unittest.TestCase):
+    def test_server_deploy_smoke_red_cleared_by_fixes_red(self):
+        r = run("v0.1.196", "failure", 5, rid=77)
+        step = "prod-gate / Candidate smoke, CI and gs-cloud CI are green for this tag's commit"
+        self.assertTrue(rh.judge_repo("gamespice-platform/server-deploy", r, step, None, False, None))
+        self.assertEqual(rh.judge_repo("gamespice-platform/server-deploy", r, step, "77", False, None), [])
+        self.assertTrue(rh.judge_repo("zees-games/game-x", r, step, "77", False, None))
+
     def test_red_for_six_days_is_stale(self):  # FC v0.1.112, 165 h
         red, _ = rh.judge_stale("game-fatal-contact", run("v0.1.112", "failure", 165), "v0.1.112", NOW - 165 * H, NOW, 6)
         self.assertEqual(len(red), 1)
