@@ -150,6 +150,12 @@ class Repo(unittest.TestCase):
                "2026-12-10T21:54:35.3967545Z   FAIL  needs gs_weapon API level 77; the server at v0.1.193 locks ...\n")
         self.assertEqual(rh.compat_addons(log), ["gs_combat", "gs_weapon"])
 
+    def test_compat_addons_ignores_other_ok_lines(self):
+        log = ("2026-12-12T20:01:36Z   ok   the publisher accepts game-x-0.1.47-pack.zip (dry run)\n"
+               "2026-12-12T20:01:40Z   ok    gs_core 58 (server has 62, gs-core v0.1.70)\n"
+               "2026-12-12T20:01:40Z   FAIL  needs gs_ui API level 32; the server at v0.1.195 locks ...\n")
+        self.assertEqual(rh.compat_addons(log), ["gs_core", "gs_ui"])
+
     def test_judges_server(self):
         self.assertTrue(rh.judges_server("    with:\n      pack: true\n"))
         self.assertTrue(rh.judges_server("      server-compat: true\n"))

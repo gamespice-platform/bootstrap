@@ -338,9 +338,10 @@ def compat_addons(log):
     """Addon dirs the red run's server-compat judged ('  ok    gs_combat 7 ...', '  FAIL  needs gs_weapon API level 77')."""
     out = []
     for l in (log or "").splitlines():
-        m = re.search(r"^(?:\S+Z )?\s*(?:ok\s+|FAIL\s+needs\s+)([a-z][a-z0-9_]*) ", l)
-        if m and m[1] not in out:
-            out.append(m[1])
+        m = re.search(r"^(?:\S+Z )?\s*(?:ok\s+([a-z][a-z0-9_]*) \d+ \(|FAIL\s+needs\s+([a-z][a-z0-9_]*) )", l)
+        name = m and (m[1] or m[2])
+        if name and name not in out:
+            out.append(name)
     return out
 
 
