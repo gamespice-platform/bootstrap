@@ -7,6 +7,7 @@
 #   - something under it was modified in the last ACTIVE_MIN minutes (a rsync stage writes before the lock is taken),
 #   - a running process has it as cwd or mentions it on its command line (godot, rsync, bash -lc ...),
 #   - (sib versions) a ws/*/<name> symlink points at it, or it is what sib/<name>/latest points at.
+# rel/*-work and rel/*-<hash> (release export caches) go after REL_DAYS (7) idle days, shot/<project> after SHOT_DAYS (14), same liveness rules.
 # Newest per name: ws/<name>, ws/<name>~2 ... ~N are copies of one worktree, so only the newest of them is kept (the older ones
 # only seed .godot imports, and cost ~3.5 GB each); the ws/<name>~src upload cache is exempt. Older copies still obey every
 # rule above. (Since 2026-11-27 gpu.sh also does this when a job ends.)
@@ -104,6 +105,23 @@ prune_staged() { # prune_staged <min idle minutes> <stop below % (0 = never)>: g
 		rm -rf "$d" && say "rm $d ($sz, idle ${age} min, $(used)% used before)"
 	done < <(oldest_first godot/*/ py/root/home/*/wt/*/)
 }
+prune_old() { # prune_old <min idle days> <dirs...>: rel/*-work, rel/*-<hash> export caches and shot/<project> copies. Same liveness
+	# rules as ws/ (touched within ACTIVE_MIN, lock held, referenced by a process); shot/<p> has its lock in shot/<p>.lock.
+	local days=$1 d age sz lk f; shift
+	for d in "$@"; do
+		d=${d%/}; [ -d "$d" ] || continue
+		touched "$d" "$(( days * 1440 ))" && continue
+		lk=""; [[ $d == shot/* ]] && lk="$d.lock"
+		if [ -n "$lk" ] && [ -e "$lk" ]; then
+			exec {f}>>"$lk" || continue
+			flock -n "$f" || { exec {f}>&-; say "keep $d (job holds its lock)"; continue; }
+			exec {f}>&-
+		fi
+		referenced "$PWD/$d" && { say "keep $d (a running process references it)"; continue; }
+		age=$(( ($(date +%s) - $(stat -c %Y "$d")) / 1440 / 60 )); sz=$(size "$d")
+		rm -rf "$d" && say "rm $d ($sz, idle ${age} days)"
+	done
+}
 sib_in_use() { # sib_in_use <name> <version dir>
 	local l
 	for l in ws/*/"$1"; do [ -L "$l" ] && [ "$(readlink -f "$l")" = "$(readlink -f "$2")" ] && return 0; done
@@ -140,6 +158,8 @@ done
 prune_ws $((WS_DAYS * 1440)) 0
 prune_dups 0
 prune_staged $((WS_DAYS * 1440)) 0
+prune_old "${REL_DAYS:-7}" rel/*-work rel/*-[0-9a-f]*/
+prune_old "${SHOT_DAYS:-14}" shot/*/
 find suite -maxdepth 1 -type f \( -name '*.log' -o -name '*.ls-files' \) -mtime +3 -delete 2>/dev/null
 [ -z "${FAKE_USED:-}" ] && find /tmp -maxdepth 1 -user "$(id -un)" -mtime +1 -exec rm -rf {} + 2>/dev/null
 

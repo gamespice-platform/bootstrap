@@ -29,9 +29,17 @@ mkdir -p "$g/ws"/{dupa,dupa~2,dupa~3,dupa~4,dupa~src,solo~2}
 for w in dupa dupa~2 dupa~3 dupa~4 dupa~src solo~2; do mkdir -p "$g/ws/$w/x"; echo x > "$g/ws/$w/x/f"; done
 old "$g/ws/dupa" "2 hours ago"; old "$g/ws/dupa~2" "3 hours ago"; old "$g/ws/dupa~3" "4 hours ago"; old "$g/ws/dupa~4" "5 hours ago"
 old "$g/ws/dupa~src" "6 hours ago"; touch "$g/suite/dupa~4.lock"; old "$g/ws/solo~2" "3 hours ago"
+mkdir -p "$g/rel"/{p-work,p-abc123,p-def456,q-work} "$g/shot"/{oldshot,newshot,lockedshot,procshot}
+for w in rel/p-work rel/p-abc123 rel/p-def456 rel/q-work shot/oldshot shot/newshot shot/lockedshot shot/procshot; do echo x > "$g/$w/f"; done
+old "$g/rel/p-work" "9 days ago"; old "$g/rel/p-abc123" "8 days ago"; old "$g/rel/p-def456" "2 days ago"; old "$g/rel/q-work" "9 days ago"
+old "$g/shot/oldshot" "15 days ago"; old "$g/shot/lockedshot" "15 days ago"; old "$g/shot/procshot" "15 days ago"; old "$g/shot/newshot" "10 days ago"
+touch "$g/shot/lockedshot.lock"
+( exec 7>>"$g/shot/lockedshot.lock"; flock -n 7; exec sleep 30 ) &
+( cd "$g/rel/q-work" && exec sleep 30 ) & ( cd "$g/shot/procshot" && exec sleep 30 ) &
 echo 50 > "$tmp/used"
 ( exec 8>>"$g/suite/dupa~4.lock"; flock -n 8; sleep 30 ) & sleep 1
 env GPU_DIR=$g FAKE_USED=$tmp/used HOME=$tmp "$here/tools/janitor.sh" dups
+env GPU_DIR=$g FAKE_USED=$tmp/used HOME=$tmp "$here/tools/janitor.sh"
 ck "idle old workspaces removed" '[ ! -d "$g/ws/idle-old" ] && [ ! -d "$g/ws/idle-older" ]'
 ck "locked workspace kept" '[ -d "$g/ws/locked" ] && grep -q "keep ws/locked (job holds" "$g/janitor.log"'
 ck "recently touched workspace kept" '[ -d "$g/ws/fresh" ]'
@@ -43,6 +51,8 @@ ck "older copies of a name removed, newest kept" '[ -d "$g/ws/dupa" ] && [ ! -d 
 ck "older copy whose lock is held kept" '[ -d "$g/ws/dupa~4" ] && grep -q "keep ws/dupa~4 (older copy" "$g/janitor.log"'
 ck "~src upload cache exempt" '[ -d "$g/ws/dupa~src" ]'
 ck "sole copy of a name kept" '[ -d "$g/ws/solo~2" ]'
+ck "idle rel/shot dirs removed" '[ ! -d "$g/rel/p-work" ] && [ ! -d "$g/rel/p-abc123" ] && [ ! -d "$g/shot/oldshot" ]'
+ck "fresh and referenced rel/shot kept" '[ -d "$g/rel/p-def456" ] && [ -d "$g/rel/q-work" ] && [ -d "$g/shot/newshot" ] && [ -d "$g/shot/lockedshot" ] && [ -d "$g/shot/procshot" ]'
 ck "ACTIVE_MIN defaults to 10" 'grep -q "ACTIVE_MIN:-10" "$here/tools/janitor.sh"'
 ck "removals logged" 'grep -q "rm ws/idle-older" "$g/janitor.log" && grep -q "rm sib/lib/bbb2" "$g/janitor.log"'
 ck "stale staged godot/py copies removed" '[ ! -d "$g/godot/stale" ] && [ ! -d "$g/py/root/home/u/wt/stale" ]'
