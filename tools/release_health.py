@@ -286,7 +286,15 @@ def cmd_served(a):
 
 def judges_server(release_yml):
     """True when a Release workflow runs the server-compat / pack gates against the released server."""
+    if compat_off(release_yml):
+        return False
     return bool(re.search(r"^\s*(pack|server-compat)\s*:\s*true\b", release_yml or "", re.M))
+
+
+def compat_off(release_yml):
+    """True when this release.yml (read at the sha being tagged) sets server-compat: false: its Release does not judge
+    against the released server, so a red server Release or an earlier red compat/boot step is not this sha's problem."""
+    return bool(re.search(r"^\s*server-compat\s*:\s*false\b", release_yml or "", re.M))
 
 
 def supersedable(step):
@@ -310,7 +318,7 @@ def judge_superseded(step, red_sha, sha, newer, server_tag, compat_rc):
     return a and b and c, ev
 
 
-def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=False):
+def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=False, no_compat=False):
     """RED lines before tagging slug; pure. run/server_run: newest_run() dicts or None; step: failing step text.
     superseded: judge_superseded() held for this red (only ever waives a released-server compat red)."""
     red = []
@@ -319,6 +327,8 @@ def judge_repo(slug, run, step, fixes_red, uses_server, server_run, superseded=F
             slug, run["tag"], run["id"], run["conclusion"], step or "?")
         if superseded and supersedable(step):
             pass
+        elif no_compat and supersedable(step):
+            pass  # the sha's release.yml has server-compat: false: it no longer runs the released-server check that went red
         elif slug.endswith("server-deploy") and SMOKE_STEP.search(step or "") and str(fixes_red) == str(run["id"]):
             pass  # the server's own Release refused for want of a recorded smoke; a tag on a smoked sha fixes it
         elif SERVER_STEPS.search(step or ""):
@@ -427,10 +437,11 @@ def check_superseded(a, slug, d, run, job, step, yml, sslug):
 def cmd_repo(a):
     slug = a.slug
     d = next((os.path.join(a.root, n) for n, s in repos_under(a.root).items() if s == slug), None)
-    yml = clf.git(d, "show", "origin/main:.github/workflows/release.yml") if d else None
+    ref = getattr(a, "sha", None) or "origin/main"  # the sha's own release.yml decides whether it judges against the server
+    yml = clf.git(d, "show", "%s:.github/workflows/release.yml" % ref) if d else None
     if yml is None:
         try:
-            r = subprocess.run(gh_cmd() + ["api", "repos/%s/contents/.github/workflows/release.yml" % slug,
+            r = subprocess.run(gh_cmd() + ["api", "repos/%s/contents/.github/workflows/release.yml?ref=%s" % (slug, ref),
                                            "-H", "Accept: application/vnd.github.raw"], capture_output=True, text=True)
             yml = r.stdout if r.returncode == 0 else ""
         except Exception:
@@ -458,7 +469,7 @@ def cmd_repo(a):
         print("%s %s Release red at the released-server compat check; superseded by %s? %s" % (
             slug, run["tag"], a.sha or "origin/main", "YES, all of (a)(b)(c) hold" if sup else "no"))
         print("\n".join(ev))
-    red = judge_repo(slug, run, step, a.fixes_red, uses, srun, sup)
+    red = judge_repo(slug, run, step, a.fixes_red, uses, srun, sup, compat_off(yml))
     if red and job:
         r = subprocess.run(gh_cmd() + ["api", "repos/%s/actions/jobs/%d/logs" % (slug, job)], capture_output=True, text=True)
         tail = [l for l in r.stdout.splitlines() if re.search(r"error|fail|refus|needs|RED", l, re.I)][-8:]

@@ -86,6 +86,19 @@ class Repo(unittest.TestCase):
         self.assertIn("never went live", out[0])
         self.assertEqual(rh.judge_repo("gamespice-platform/sim", run("v0.2.45", "success", 2), "", None, False, self.RED_SERVER), [])
 
+    def test_server_compat_false_in_release_yml_ignores_server_and_compat_red(self):
+        yml = "with:\n  pack: true\n  server-compat: false\n"
+        self.assertFalse(rh.judges_server(yml))
+        self.assertTrue(rh.judges_server("with:\n  pack: true\n"))
+        self.assertTrue(rh.compat_off(yml))
+        self.assertFalse(rh.compat_off("with:\n  server-compat: true\n"))
+        step = "release / release / A released server can run this pack"
+        r = run("v0.1.19", "failure", 30, rid=7)
+        self.assertEqual(rh.judge_repo("o/r", r, step, None, False, self.RED_SERVER, False, True), [])
+        self.assertTrue(rh.judge_repo("o/r", r, step, None, False, self.RED_SERVER, False, False))
+        # every other red step still blocks
+        self.assertTrue(rh.judge_repo("o/r", r, "validate / validate / Import, parse, and run every suite", None, False, None, False, True))
+
     def test_green_is_green(self):
         self.assertEqual(rh.judge_repo("o/r", run("v1", "success", 2), "", None, True, self.GREEN_SERVER), [])
 
