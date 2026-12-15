@@ -1577,6 +1577,8 @@ if [ "$kind" = tool ] && [ "$mode" = git ] && [ -s "$list" ]; then
 fi
 # kind=tool (2026-11-11): a repo tool script, not a suite. Stamp now; what the job changed comes back afterwards.
 [ "$kind" = tool ] && : > "$ws/.tool-stamp"
+# A tool job may change .godot (its own --import) with no import step here: the next job must not trust the old stamp.
+[ "$kind" = tool ] && rm -f .godot/.gpu-imported
 export XDG_RUNTIME_DIR=/run/user/$(id -u) GODOT=$HOME/gpu/bin/godot GPU_LS_FILES=$list
 [ "$kind" = tool ] && unset GPU_LS_FILES
 export PATH=$HOME/gpu/suite/.shim:$PATH
@@ -1655,77 +1657,174 @@ itimeout=${GPU_IMPORT_TIMEOUT:-1800} itries=${GPU_IMPORT_TRIES:-3} itry=0
 # 2026-11-28 (fc-headless-net-1, part 2): a shard sends every suite of one tree to the box at once, each in its own
 # workspace (<project>~N), and SEED_WS only helps when a complete copy already exists, so on a cold box all of them
 # imported the same ~10k assets from scratch side by side (15 FC imports, load 158 on PH), and none finished in 1800 s.
-# Now one import per project runs at a time (suite/import.<project>.lock, waited for up to GPU_IMPORT_LOCK_WAIT s,
-# default 3600, 0 = no limit; past that this one imports beside it). The workspace is marked incomplete while its import
-# runs, so neither SEED_WS nor this step takes outputs from it half-done. Once the lock is ours, outputs this workspace
-# lacks are hard-linked from a complete sibling workspace of the project (Godot replaces a file by rename, so a reimport
-# here never touches the sibling's copy) and the import below only redoes what differs.
-mkdir -p .godot/imported; : > "$imark"
-# 2026-11-29: worktrees of one repo (land-1128-game-fatal-contact, fc-kill-race, fc-hitreg-hosted ...) each have their own
-# directory name, so each cold-imported the same ~10k FC assets side by side and none could seed from the others. The
-# lock and the sibling seeding below are keyed by the game's config/name in project.godot, so one worktree imports and
-# every other worktree of the same game links its outputs and only re-imports what differs (Godot checks each source's
-# md5 against the linked .md5, so a changed asset is still re-imported).
+# The workspace is marked incomplete while its import runs, so neither SEED_WS nor this step takes outputs from it
+# half-done. Outputs this workspace lacks are hard-linked from a complete sibling workspace of the project (Godot
+# replaces a file by rename, so a reimport here never touches the sibling's copy) and the import only redoes what differs.
+# 2026-11-29: worktrees of one repo each have their own directory name, so sibling seeding and the cold lock below are
+# keyed by the game's config/name in project.godot (Godot checks each source's md5 against the linked .md5, so a
+# changed asset is still re-imported).
+#
+# 2026-12-15 (weapon-polish-loop-1, #21928): the per-game lock (suite/import.<game>.lock) was held for EVERY import, warm
+# ones too, so 25 FC jobs queued on PH behind one import at a time (40 s for a no-op import, ~3 min for a new worktree's
+# md5 scan), the oldest 29 min, with the box at load 4 on 40 cores; each copy (~N) of an identical tree imported again.
+# Now:
+# - every import is stamped with the identity of what it was built from (.godot/.gpu-imported: md5 of the synced tree
+#   as tree_hash lists it, the sibling versions and the godot binary). A job whose workspace already carries the stamp of
+#   its tree skips the import outright, and one whose tree another complete workspace already imported clones that
+#   .godot (outputs hard-linked) instead of importing (GPU_IMPORT_REUSE=0 turns both off);
+# - jobs of one tree wait for each other on suite/import.<game>.<tree>.lock, so the first imports and the rest clone;
+# - only a cold import (no complete workspace of the game on the box yet: the 2026-11-28 stampede) takes the per-game
+#   lock; a warm one (a complete sibling to link from) imports beside others, capped by the host-wide slots alone, and
+#   a cold waiter turns warm the moment the running cold import completes. Waits poll, so no fd is held while waiting.
+# None of these locks can go stale: they are flocks, released when the holder dies (the orphan watcher ends a job's
+# group within ~15 s of its ssh going).
+istamp=.godot/.gpu-imported
+ireuse=${GPU_IMPORT_REUSE:-1}
 iname=$(sed -n 's/^config\/name="\(.*\)"$/\1/p' project.godot 2>/dev/null | head -1)
 ikey=$(printf '%s' "${iname:-$project}" | tr -c 'A-Za-z0-9._-' _)
-exec {il}>>"$HOME/gpu/suite/import.$ikey.lock"
-iwait=${GPU_IMPORT_LOCK_WAIT:-3600}
-# 2026-11-29: past the wait this used to import beside the running one; on a loaded PH every waiter did, which made the
-# running import slower still (13 holdscale + 13 land-1128 side-by-side FC imports, loop0 at 100% util). Give the job back.
-if ! { if [ "$iwait" = 0 ]; then flock "$il"; else flock -w "$iwait" "$il"; fi; }; then
-	echo "gpu.sh: BUSY another import of $project on $(hostname) is still running after ${iwait}s; job given back" >&2
-	exit 75
+# Directories count without their mtime: what lands in them (.godot, a clone, logs) is not the tree. *.import files count
+# by content, not mtime: agents re-importing the shared checkouts FC links (fc-dm-maps, gs-audio: ~17k .import files)
+# rewrite them unchanged every few minutes, which made every upload a new key (PH, 2026-12-15). ~1 s on FC.
+# The stamp holds two keys: line 1 the tree AFTER the import, line 2 the tree it started from. The import itself rewrites
+# the *.import files of linked shared checkouts (path= carries the md5 of the res:// path, which differs from the project
+# that last imported them locally), so the tree an import leaves is not the tree it was given. Only line 1 means "nothing
+# to import": line 2 alone would leave .import files pointing at outputs that do not exist here.
+import_tkey() {
+	{ printf 'sibs %s\n' "$sibs"; stat -Lc 'godot %s %Y' "$GODOT" 2>/dev/null
+	  LC_ALL=C find -L . \( -type d \( -name '.godot*' -o -name .git -o -name screenshots \) \) -prune -o -type d -printf 'd %m %P\n' \
+		-o -type f -name '*.import' -printf 'i %m %s %P\n' -o -printf '%y %m %s %T@ %P\n' 2>/dev/null | LC_ALL=C sort
+	  LC_ALL=C find -L . \( -type d \( -name '.godot*' -o -name .git -o -name screenshots \) \) -prune -o -type f -name '*.import' -print0 2>/dev/null \
+		| LC_ALL=C sort -z | xargs -0r cat 2>/dev/null
+	} | md5sum | cut -c1-32
+}
+tkey=$(import_tkey)
+iwait=${GPU_IMPORT_LOCK_WAIT:-3600}; iend=$(( $(date +%s) + iwait ))
+iwait_left() { [ "$iwait" = 0 ] || [ "$(date +%s)" -lt "$iend" ]; }
+# import_sib: the first complete workspace of this project or game other than ours (for linking outputs).
+import_sib() {
+	local sd sws pg list=("$HOME/gpu/ws/$project/$project" "$HOME/gpu/ws/$project"~*/"$project")
+	if [ -n "$iname" ]; then
+		for pg in $(ls -td "$HOME"/gpu/ws/*/*/.godot/imported 2>/dev/null); do
+			sd=${pg%/.godot/imported}
+			case $sd in "$HOME/gpu/ws/$project/$project"|"$HOME/gpu/ws/$project"~*/"$project") continue ;; esac
+			grep -qxF "config/name=\"$iname\"" "$sd/project.godot" 2>/dev/null && list+=("$sd")
+		done
+	fi
+	for sd in "${list[@]}"; do
+		sws=${sd%/*}
+		[ "$sws" != "$ws" ] && [ -d "$sd/.godot/imported" ] && [ -f "$sd/.godot/global_script_class_cache.cfg" ] && [ ! -e "$sd/.godot/.gpu-import-incomplete" ] || continue
+		echo "$sd"; return 0
+	done
+	return 1
+}
+# import_clone: replaces this workspace's .godot by a copy of a complete one stamped with our tree, before or after its
+# import (outputs hard-linked, the rest copied). From a "before" match the source's *.import files come too (they are what
+# the import would write here) and our tree must then be the source's "after" key. The source's small files are listed
+# before and after the copy: a job there rewriting them meanwhile (game.sh's own import) or a new tree arriving there
+# throws the copy away.
+import_clone() {
+	[ "$ireuse" != 0 ] || return 1
+	local st sg sws tmp snap n spost spre
+	for st in "$HOME"/gpu/ws/*/*/.godot/.gpu-imported; do
+		sg=${st%/.gpu-imported}
+		{ read -r spost; read -r spre; } 2>/dev/null < "$st" || continue
+		[ "$sg" != "$PWD/.godot" ] && { [ "$spost" = "$tkey" ] || [ "$spre" = "$tkey" ]; } && [ -f "$sg/global_script_class_cache.cfg" ] && [ ! -e "$sg/.gpu-import-incomplete" ] || continue
+		if [ "$spost" != "$tkey" ]; then
+			# Links inside a workspace point at its own sibling copies (../fc-dm-maps), so this writes only here.
+			(cd "${sg%/.godot}" && LC_ALL=C find -L . \( -type d \( -name '.godot*' -o -name .git -o -name screenshots \) \) -prune -o -type f -name '*.import' -print0 2>/dev/null |
+				xargs -0r cp --parents -t "$OLDPWD") 2>/dev/null || continue
+			[ "$(import_tkey)" = "$spost" ] || continue
+		fi
+		snap=$(cd "$sg" && find . \( -path ./imported -o -path ./test-logs \) -prune -o -printf '%y %s %T@ %P\n' 2>/dev/null | LC_ALL=C sort | md5sum)
+		tmp=.godot-clone.$$; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+		if (cd "$sg" && find . -mindepth 1 -maxdepth 1 ! -name imported ! -name test-logs ! -name .gpu-imported ! -name .gpu-import-incomplete -exec cp -a --reflink=auto {} "$OLDPWD/$tmp/" \;) 2>/dev/null &&
+		   { cp -al "$sg/imported" "$tmp/imported" 2>/dev/null || { rm -rf "$tmp/imported"; cp -a --reflink=auto "$sg/imported" "$tmp/imported"; }; } &&
+		   [ "$(head -1 "$st" 2>/dev/null)" = "$spost" ] && [ ! -e "$sg/.gpu-import-incomplete" ] &&
+		   [ "$(cd "$sg" && find . \( -path ./imported -o -path ./test-logs \) -prune -o -printf '%y %s %T@ %P\n' 2>/dev/null | LC_ALL=C sort | md5sum)" = "$snap" ]; then
+			n=$(import_heal "$tmp/imported")
+			if [ "${n:-0}" = 0 ]; then
+				printf '%s\n%s\n' "$spost" "$tkey" > "$tmp/.gpu-imported"
+				rm -rf ".godot-old.$$"; mv -T .godot ".godot-old.$$" 2>/dev/null
+				if mv -T "$tmp" .godot; then
+					( rm -rf ".godot-old.$$" ) </dev/null >/dev/null 2>&1 6>&- 7>&- 9>&- {f}>&- &
+					sws=${sg%/.godot}; echo "gpu.sh: import skipped in $wsid on $(hostname): cloned .godot of the same tree from ${sws#$HOME/gpu/ws/}" | tee "$ilog" >&2
+					return 0
+				fi
+				mv -T ".godot-old.$$" .godot 2>/dev/null
+			fi
+		fi
+		rm -rf "$tmp"
+	done
+	return 1
+}
+idone=0
+if [ "$ireuse" != 0 ] && [ "$(head -1 "$istamp" 2>/dev/null)" = "$tkey" ] && [ ! -e "$imark" ] && [ -f "$ccache" ] && [ "${n:-0}" = 0 ]; then
+	idone=1; echo "gpu.sh: import skipped in $wsid on $(hostname): its .godot is already the import of this tree" | tee "$ilog" >&2
 fi
-# 2026-11-29: the lock above is keyed by the directory name, and every worktree has its own (land-1128-game-fatal-contact,
-# fc-slowlead, fc-game-holdscale ...), so 19 cold FC imports still ran at once (load 158, nothing finished). A host-wide
-# slot count caps them: GPU_IMPORT_SLOTS imports at a time across all projects (default 4, 0 = no cap), each slot a
-# suite/importslot.<n>.lock, waited for up to GPU_IMPORT_LOCK_WAIT s like the lock above. The slot fd is held until the
-# import ends (godot inherits it, which only extends the hold to its own lifetime).
-islots=${GPU_IMPORT_SLOTS:-4}; isl=
+if [ "$idone" = 0 ]; then
+mkdir -p .godot/imported; rm -f "$istamp"; : > "$imark"
+it0=$(date +%s)
+exec {itl}>>"$HOME/gpu/suite/import.$ikey.$tkey.lock"
+while ! flock -n "$itl"; do
+	iwait_left || { echo "gpu.sh: BUSY another import of this $project tree on $(hostname) is still running after ${iwait}s; job given back" >&2; exit 75; }
+	sleep 3
+done
+import_clone && idone=1
+fi
+if [ "$idone" = 0 ]; then
+: > "$imark"
+# Cold (no complete workspace of the game yet): one import per game at a time. A waiter goes on as soon as the running
+# cold import completes, linking its outputs. 2026-11-29: past the wait the job is given back, never imported beside.
+exec {il}>>"$HOME/gpu/suite/import.$ikey.lock"
+isd=$(import_sib)
+if [ -z "$isd" ]; then
+	while ! flock -n "$il"; do
+		isd=$(import_sib) && break
+		iwait_left || { echo "gpu.sh: BUSY another import of $project on $(hostname) is still running after ${iwait}s; job given back" >&2; exit 75; }
+		sleep 5
+	done
+	[ -n "$isd" ] || isd=$(import_sib)
+fi
+# 2026-11-29: a host-wide slot count caps imports across all projects: GPU_IMPORT_SLOTS at a time (default 4, 0 = no
+# cap; 2026-12-15: a fifth of the box's CPUs when that is more, 8 on PH's 40), each slot a suite/importslot.<n>.lock,
+# waited for up to GPU_IMPORT_LOCK_WAIT s like the locks above. The slot fd is held until the import ends.
+icpu=$(( $(nproc 2>/dev/null || echo 4) / 5 )); [ "$icpu" -gt 4 ] || icpu=4
+islots=${GPU_IMPORT_SLOTS:-$icpu}; isl=
 if [ "$islots" != 0 ]; then
-	iend=$(( $(date +%s) + ${GPU_IMPORT_LOCK_WAIT:-3600} ))
 	while [ -z "$isl" ]; do
 		for k in $(seq 1 "$islots"); do
 			exec {isl}>>"$HOME/gpu/suite/importslot.$k.lock"
 			flock -n "$isl" && break 2
 			exec {isl}>&-; isl=
 		done
-		[ "${GPU_IMPORT_LOCK_WAIT:-3600}" != 0 ] && [ "$(date +%s)" -ge "$iend" ] && { echo "gpu.sh: BUSY no import slot on $(hostname) after ${GPU_IMPORT_LOCK_WAIT:-3600}s; job given back" >&2; exit 75; }
+		iwait_left || { echo "gpu.sh: BUSY no import slot on $(hostname) after ${iwait}s; job given back" >&2; exit 75; }
 		sleep 5
 	done
 fi
-isibs=("$HOME/gpu/ws/$project/$project" "$HOME/gpu/ws/$project"~*/"$project")
-if [ -n "$iname" ]; then
-	for pg in $(ls -td "$HOME"/gpu/ws/*/*/.godot/imported 2>/dev/null); do
-		sd=${pg%/.godot/imported}
-		case $sd in "$HOME/gpu/ws/$project/$project"|"$HOME/gpu/ws/$project"~*/"$project") continue ;; esac
-		grep -qxF "config/name=\"$iname\"" "$sd/project.godot" 2>/dev/null && isibs+=("$sd")
-	done
-fi
-for sd in "${isibs[@]}"; do
-	sws=${sd%/*} sg=$sd/.godot
-	[ "$sws" != "$ws" ] && [ -d "$sg/imported" ] && [ -f "$sg/global_script_class_cache.cfg" ] && [ ! -e "$sg/.gpu-import-incomplete" ] || continue
+echo "gpu.sh: importing $wsid on $(hostname) after $(( $(date +%s) - it0 ))s waiting ($([ -n "$isd" ] && echo "warm, linking ${isd#$HOME/gpu/ws/}" || echo cold))" >&2
+if [ -n "$isd" ]; then
+	sg=$isd/.godot
 	before=$(find .godot/imported -maxdepth 1 -type f | wc -l)
 	cp -aln "$sg/imported/." .godot/imported/ 2>/dev/null
 	n=$(import_heal .godot/imported)
-	echo "gpu.sh: linked $(( $(find .godot/imported -maxdepth 1 -type f | wc -l) - before )) import outputs into $wsid from ${sws##*/}/${sd##*/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
-	break
-done
+	echo "gpu.sh: linked $(( $(find .godot/imported -maxdepth 1 -type f | wc -l) - before )) import outputs into $wsid from ${isd#$HOME/gpu/ws/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
+fi
 while :; do
 	itry=$((itry + 1))
-	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&-
+	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
 	irc=$?
 	# A stale class cache (a script gained a class_name or a member since the last run here) reads as
 	# "Could not resolve external class member"; one import over a cleared cache fixes it, so retry once.
 	if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 		rm -f .godot/global_script_class_cache.cfg .godot/uid_cache.bin
-		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&-
+		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
 		irc=$?
 	fi
 	grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog" && break
 	n=$(import_heal .godot/imported)
 	miss=$(import_missing .)
-	if [ "$irc" = 0 ] && [ "${n:-0}" = 0 ] && [ "${miss:-0}" = 0 ]; then rm -f "$imark"; break; fi
+	# The stamp goes on before the marker comes off, so a clone never sees a complete .godot without it.
+	if [ "$irc" = 0 ] && [ "${n:-0}" = 0 ] && [ "${miss:-0}" = 0 ]; then printf '%s\n%s\n' "$(import_tkey)" "$tkey" > "$istamp"; rm -f "$imark"; break; fi
 	: > "$imark"
 	echo "gpu.sh: import of $project on $(hostname) incomplete after try $itry (rc=$irc$([ "$irc" = 124 ] && echo ", timed out after ${itimeout}s"), $miss outputs missing, $n cut short, load $(cut -d' ' -f1 /proc/loadavg))" >&2
 	if [ "$itries" != 0 ] && [ "$itry" -ge "$itries" ]; then
@@ -1733,7 +1832,10 @@ while :; do
 		exit 75
 	fi
 done
+echo "gpu.sh: imported $wsid on $(hostname) in $(( $(date +%s) - it0 ))s from the first wait" >&2
 exec {il}>&-; [ -z "$isl" ] || exec {isl}>&-
+fi
+[ -z "${itl:-}" ] || exec {itl}>&-
 # A parse error only shows as a suite hung until its timeout; stop here and say it.
 if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 	echo "gpu.sh: import of $project failed on the box:"
@@ -1872,7 +1974,7 @@ rm -rf "$tmp"
 sg=ws/$src/${src%%~*}/.godot
 if mkdir -p "$tmp" && (cd "$sg" && find . -mindepth 1 -maxdepth 1 ! -name imported -exec cp -a --reflink=auto {} "$OLDPWD/$tmp/" \;) 2>/dev/null \
 	&& { [ ! -d "$sg/imported" ] || cp -al "$sg/imported" "$tmp/imported" 2>/dev/null || { rm -rf "$tmp/imported"; cp -a --reflink=auto "$sg/imported" "$tmp/imported"; }; }; then
-	rm -rf "$tmp/test-logs" "$tmp/global_script_class_cache.cfg" "$tmp/uid_cache.bin" "$tmp/.gpu-import-incomplete"
+	rm -rf "$tmp/test-logs" "$tmp/global_script_class_cache.cfg" "$tmp/uid_cache.bin" "$tmp/.gpu-import-incomplete" "$tmp/.gpu-imported"
 	# Never pass on an output a full disk cut short in the source (import_heal, from GUARD_FN).
 	n=$(import_heal "$tmp/imported"); [ "${n:-0}" = 0 ] || echo "gpu.sh: dropped $n cut-short import outputs from $src's .godot before seeding $wsid" >&2
 	mv -T "$tmp" "$dst/.godot" 2>/dev/null && echo "gpu.sh: seeded $wsid's .godot on this box from $src" >&2
