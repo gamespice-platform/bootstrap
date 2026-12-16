@@ -826,10 +826,28 @@ fair_mark() { local d; d=$(fair_dir); touch "$d/$(fair_name "$1" "$2")" 2>/dev/n
 fair_clear() { local d; d=$(fair_dir); rm -f "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
 fair_live_excl() { find "$1" -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | sort -t. -k2,2n -k3,3n; }
 fair_suites() { find "$1" -maxdepth 1 -name 'suite.*' -newermt "${GPU_WAITER_FRESH_S:-180} seconds ago" 2>/dev/null | wc -l; }
+# fair_holders: who holds the box now. Suites name themselves in suite.<n>.who; an exclusive job is found through the
+# process that has ~/gpu/.gate or ~/gpu/.lock open (its command line, cut to 120 characters).
+fair_holders() {
+	local f w p fd t seen=' '
+	for f in "$HOME"/gpu/suite.*.who; do
+		[ -s "$f" ] && echo "  suite slot $(basename "${f#*/suite.}" .who): $(head -c 120 "$f" | tr '\n' ' ')"
+	done
+	for p in /proc/[0-9]*; do
+		for fd in "$p"/fd/*; do
+			t=$(readlink "$fd" 2>/dev/null) || continue
+			case $t in "$HOME/gpu/.gate"|"$HOME/gpu/.lock") ;; *) continue ;; esac
+			case $seen in *" ${p#/proc/} "*) break ;; esac
+			seen="$seen${p#/proc/} "
+			echo "  pid ${p#/proc/} holds ${t##*/}: $(tr '\0' ' ' < "$p/cmdline" 2>/dev/null | head -c 120)"
+			break
+		done
+	done
+}
 fair_excl() {
 	local d me t0 now ahead seen f w cap=${GPU_EXCL_DEFER_MAX_S:-600} top=$BASHPID pos said=
 	d=$(fair_dir); now=$(date +%s); t0=${GPU_FAIR_T0:-$now}; me=excl.$t0.$BASHPID
-	find "$d" -maxdepth 1 -mmin +30 -delete 2>/dev/null
+	find "$d" -mindepth 1 -maxdepth 1 -mmin +30 -delete 2>/dev/null
 	: > "$d/$me"
 	( i=0; while kill -0 "$top" 2>/dev/null; do [ $((i % 10)) = 0 ] && touch "$d/$me" 2>/dev/null; i=$((i + 1)); sleep 2; done; rm -f "$d/$me" ) </dev/null >/dev/null 2>&1 &
 	while :; do
@@ -844,9 +862,9 @@ fair_excl() {
 		pos=$((ahead + 1)); printf 'pos=%s suites_waiting=%s\n' "$pos" "$w" > "$d/$me"
 		if [ "$ahead" = 0 ] && { [ "$w" = 0 ] || [ $((now - t0)) -ge "$cap" ]; }; then echo running > "$d/$me"; break; fi
 		if [ "$ahead" != 0 ]; then
-			[ "$said" = "p$pos" ] || echo "gpu.sh: exclusive queue position $pos on $(hostname)" >&2; said=p$pos
+			[ "$said" = "p$pos" ] || { echo "gpu.sh: exclusive queue position $pos on $(hostname)" >&2; fair_holders >&2; }; said=p$pos
 		else
-			[ "$said" = s ] || echo "gpu.sh: $w suite offer(s) are waiting; letting them in first (up to $cap s)" >&2; said=s
+			[ "$said" = s ] || { echo "gpu.sh: $w suite offer(s) are waiting; letting them in first (up to $cap s)" >&2; fair_holders >&2; }; said=s
 		fi
 		sleep "${GPU_FAIR_POLL_S:-5}"
 	done
