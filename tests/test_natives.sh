@@ -69,4 +69,6 @@ grep -q 'natives-\$plat' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 keeps a stamp pe
 grep -q 'function Fetch-Natives' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 has Fetch-Natives" $?
 grep -q 'LibDir' "$H/bootstrap.ps1" && grep -q 'function Test-NativeBuiltHere' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 reads the library directory too" $?
 [ "$(grep -c 'fetch_natives "\$p"' "$H/bootstrap.sh")" = 2 ]; ok_ "sync and --links both fetch natives" $?
+grep -q 'function Write-BuildStamp' "$H/bootstrap.ps1" && grep -q 'natives_id.json' "$H/bootstrap.ps1" && grep -q 'build_id.json' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 defines Write-BuildStamp (natives_id.json, build_id.json)" $?
+awk '/^function Export-GameRun/,/^}/' "$H/bootstrap.ps1" | grep -q '^    Write-BuildStamp \$dir \$outDir'; ok_ "Export-GameRun calls Write-BuildStamp before the export" $?
 echo "test_natives: $pass passed, $fail failed"; [ "$fail" = 0 ]

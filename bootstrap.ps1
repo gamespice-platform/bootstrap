@@ -2002,6 +2002,35 @@ function Export-Game ($want) {
     finally { Restore-MapFolders $dir }
 }
 
+# build_id.json and natives_id.json: what an exported build reports about itself. The .natives-<platform> stamp is a
+# dot-file and never reaches an export's pack, so a Windows build said gs-sim version=unknown. Both are written into the
+# project before the export (the preset's include_filter has *.json, so they are packed) and beside the executable.
+# Same shape as gs-ci package.sh stamp_build: natives_id.json {"<platform>": "<tag>"}, build_id.json {commit, branch, ...}.
+function Write-BuildStamp ($dir, $outDir) {
+    $parts = @(); $gsSim = ''
+    foreach ($f in @(Get-ChildItem (Join-Path $dir 'addons\gs_sim\bin') -Force -Filter '.natives-*' -File -ErrorAction SilentlyContinue)) {
+        $tag = ((Get-Content $f.FullName -TotalCount 1) -split ' ')[0]
+        if (-not $tag) { continue }
+        $parts += ('"{0}": "{1}"' -f $f.Name.Substring('.natives-'.Length), $tag)
+        if (-not $gsSim) { $gsSim = $tag }
+    }
+    $commit = 'unknown'; $branch = ''
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $c = (& git -C $dir rev-parse --short=12 HEAD 2>$null); if ($LASTEXITCODE -eq 0 -and $c) { $commit = "$c".Trim() }
+        $b = (& git -C $dir symbolic-ref -q --short HEAD 2>$null); if ($LASTEXITCODE -eq 0 -and $b) { $branch = "$b".Trim() }
+    }
+    if (-not $gsSim) { $gsSim = 'unknown' }
+    $built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $build = '{{"commit": "{0}", "branch": "{1}", "version": "{2}", "gs_sim": "{3}", "built": "{4}"}}' -f $commit, $branch, $commit, $gsSim, $built
+    $enc = New-Object Text.UTF8Encoding($false)
+    foreach ($d in @($dir, $outDir)) {
+        [IO.File]::WriteAllText((Join-Path $d 'build_id.json'), $build + "`n", $enc)
+        if ($parts.Count -gt 0) { [IO.File]::WriteAllText((Join-Path $d 'natives_id.json'), ('{' + ($parts -join ', ') + "}`n"), $enc) }
+    }
+    if ($parts.Count -eq 0) { Warn 'export' 'no addons\gs_sim\bin\.natives-* stamp, so the build will report gs-sim version=unknown (run .\bootstrap.ps1 to fetch it)' }
+    else { Ok 'export' "stamped build_id.json $commit, natives_id.json {$($parts -join ', ')}" }
+}
+
 function Export-GameRun ($want, $proj, $dir) {
     $bin = Find-Godot
     if (-not $bin) { Write-Host 'Godot was not found. Run .\bootstrap.ps1 -GetGodot, or set $env:GODOT to the executable.' -ForegroundColor Red; return $false }
@@ -2032,6 +2061,7 @@ function Export-GameRun ($want, $proj, $dir) {
     $outDir = Split-Path $exe -Parent
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $log = Join-Path $outDir 'export.log'
+    Write-BuildStamp $dir $outDir
     Write-Host "importing $proj" -ForegroundColor Cyan
     & $bin --headless --path $dir --import 2>&1 | Out-Null
     # The last build's files go first: a stale library beside a new executable would pass the check below.

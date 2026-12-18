@@ -11,7 +11,7 @@ foreach ($e in $errors) { Write-Host "  $($e.Extent.StartLineNumber): $($e.Messa
 foreach ($p in 'Export', 'PlayExport', 'PlayArgs') {
     Check "param -$p exists" ([bool]($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $p }))
 }
-$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
+$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
 $funcs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)
 foreach ($w in $wanted) {
     $f = $funcs | Where-Object { $_.Name -eq $w } | Select-Object -First 1
@@ -166,6 +166,22 @@ $env:GS_IMPORT_MAPS = '1'
 Hide-MapFolders $mg
 Check 'maps visible: GS_IMPORT_MAPS=1 hides nothing' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory).Count -eq 2)
 $env:GS_IMPORT_MAPS = ''
+
+# Export-GameRun stamps the export: the .natives-* dot-file never reaches a pack, so natives_id.json and build_id.json carry gs-sim.
+function Warn ($n, $m) { $script:warned += $m }
+$sg = Join-Path $env:T 'game-stamp'; $so = Join-Path $env:T 'game-stamp-out'
+$sb = Join-Path $sg 'addons/gs_sim/bin'; New-Item -ItemType Directory -Force -Path $sb, $so | Out-Null
+Set-Content -Path (Join-Path $sb '.natives-windows-x86_64') -Value 'v0.2.53 windows-x86_64'
+Write-BuildStamp $sg $so
+foreach ($d in $sg, $so) {
+    $n = Get-Content (Join-Path $d 'natives_id.json') -Raw | ConvertFrom-Json
+    Check "stamp: natives_id.json in $d names the gs-sim tag" ($n.'windows-x86_64' -eq 'v0.2.53')
+    $b = Get-Content (Join-Path $d 'build_id.json') -Raw | ConvertFrom-Json
+    Check "stamp: build_id.json in $d has gs_sim and a commit" ($b.gs_sim -eq 'v0.2.53' -and $b.commit)
+}
+Remove-Item (Join-Path $sb '.natives-windows-x86_64'); Remove-Item (Join-Path $sg 'natives_id.json')
+$script:warned = @(); Write-BuildStamp $sg $so
+Check 'stamp: no stamp file warns, writes no natives_id.json' ($script:warned.Count -eq 1 -and -not (Test-Path (Join-Path $sg 'natives_id.json')))
 
 Write-Host "test_export: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
