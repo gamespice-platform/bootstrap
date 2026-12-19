@@ -1699,7 +1699,7 @@ function Get-DefaultExportPreset ($proj, $preset, $idx) {
     @("[preset.$idx]", '', "name=`"$preset`"", "platform=`"$platform`"", 'runnable=true',
         'advanced_options=false', 'dedicated_server=false', 'custom_features=""',
         'export_filter="all_resources"',
-        'include_filter="*.json, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"',
+        'include_filter="*.json, *.html, *.bin, *.yml, *.txt, *.tsv, *.conf, *.cfg, *.gs-pack"',
         'exclude_filter="examples/*, tests/*, tools/*, ci/*, docs/*, images/*, build/*, screenshots/*, lightbake_work/*, gs_cloud/*, web/build/*, maps/imported/*, maps/imported_dm/*, maps/dev/*, export_presets*.cfg"',
         "export_path=`"$path`"", 'encryption_include_filters=""', 'encryption_exclude_filters=""',
         'seed=0', 'encrypt_pck=false', 'encrypt_directory=false', 'script_export_mode=2', '',
