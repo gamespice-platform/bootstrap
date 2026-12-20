@@ -14,7 +14,7 @@ import json, os, sys, urllib.request, urllib.error
 cfg = dict(l.rstrip("\n").split("=", 1) for l in open(os.environ["FORGEJO_ENV_FILE"]) if "=" in l)
 base, tok = cfg["FORGEJO_URL"], cfg["FORGEJO_TOKEN"]
 def get(path):
-    r = urllib.request.Request(base + "/api/v1" + path, headers={"Authorization": "token " + tok})
+    r = urllib.request.Request(base + "/api/v1" + path, headers={"Authorization": "token " + tok, "User-Agent": "gs-bootstrap-ci-red/1"})
     with urllib.request.urlopen(r, timeout=15) as f:
         return json.load(f)
 for slug in (l.strip() for l in sys.stdin if l.strip()):
