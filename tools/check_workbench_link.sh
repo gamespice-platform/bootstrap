@@ -41,5 +41,8 @@ for a in gs_core gs_ui gs_menu gs_settings; do
 done
 [ -f "$tmp/out/gs-workbench/addons/gs_workbench/plugin.cfg" ] || bad "gs-workbench source not cloned with its addon"
 
+# The release export ships the workbench scripts and the HTTP page (tools/check_workbench_export.py).
+python3 "$here/tools/check_workbench_export.py" --bootstrap "$here/bootstrap.sh" || bad "the release export drops the workbench scripts or its HTTP page"
+
 [ $fail = 0 ] && echo "ok: gs-workbench is in every game's addon list and bootstrap links it"
 exit $fail
