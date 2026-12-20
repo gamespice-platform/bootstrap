@@ -11,7 +11,7 @@
      "sample": "4.0 [error] The map's scene is not there."},
     {"id": "pack-404", "game": "any", "date": "2026-12-06",
      "symptom": "A pinned or listed pack answers 404 (playlot-maps lock pinned a version the CDN never had; fc-weapons 1.3.0 vanished).",
-     "pattern": "(pack|manifest|content)[^\\n]*\\b(404|410)\\b|\\b(404|410)\\b[^\\n]*(manifest|/content/)",
+     "pattern": "(pack|manifest|content)[^\\n]*\\b(404|410)\\b(?!\\.\\d)(?!\\.\\d)|\\b(404|410)\\b(?!\\.\\d)[^\\n]*(manifest|/content/)",
      "sample": "3.1 [error] GET https://content.gamespice.net/content/gamemann/playlot-maps/1.0.4/manifest.json 404"},
     {"id": "pack-missing", "game": "any", "date": "2026-11-17",
      "symptom": "The store has no pack holding an addon or map the game needs.",

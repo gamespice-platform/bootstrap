@@ -72,6 +72,13 @@ class Smoke(unittest.TestCase):
         ok = "25.3 [log] inf cloud.mount mounted build_ms=76 files=404 uids_ms=410 content=gamemann/mg-prop-hunt@1.0.4\n"
         self.assertEqual(ps.scan_text(ok, self.reg), [])
 
+    def test_log_timestamp_404_is_not_a_404(self):
+        # a log line stamped 404.2 s (404 seconds into the run) that mentions a manifest is not an HTTP 404
+        ok = "404.2 [log] WRN gs_map.bsp_mesh deprecated legacy manifest format, republish the pack expected=gs-bsp-mesh\n"
+        self.assertEqual(ps.scan_text(ok, self.reg), [])
+        ok = "410.7 [log] inf cloud.mount content=gamemann/x@1.0.4 ok\n"
+        self.assertEqual(ps.scan_text(ok, self.reg), [])
+
     def test_real_404_still_red(self):
         for line in ("3.1 [error] GET https://content.gamespice.net/content/gamemann/x/1.0.4/manifest.json 404",
                      "3.1 [error] cloud.mount failed: content=gamemann/x@1.0.4 http 404",
