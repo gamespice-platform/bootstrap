@@ -188,6 +188,7 @@ adapt_mode() {
 }
 set_box() {
 	BOX=$1
+	local hi=85 lo=70 ramp=90
 	case $BOX in
 		staging)   HOST=gamedev@staging.deacon.internal;   BOX_DESC="the laptop (staging)"
 		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_CEIL=${GPU_SUITE_CEIL:-12} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
@@ -199,13 +200,16 @@ set_box() {
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
 		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
-		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-8} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30} ;;
+		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-8} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
+		           # 2026-12-21: refused ~5 offers/s at load 25 of 40 with PSI cpu 0.4% (70% closed mark + 90 s of starts).
+		           hi=100 lo=85 ramp=45 ;;
 		*) die "unknown GPU_BOX '$BOX' (staging, staging02 or ph)" ;;
 	esac
 	HOST=${GPU_HOST:-$HOST}
 	ADAPT=$(adapt_mode)
 	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
-	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=${GPU_ADAPT_COST:-1} GPU_ADAPT_HI=${GPU_ADAPT_HI:-85} GPU_ADAPT_LO=${GPU_ADAPT_LO:-70} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-90} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95}"
+	BOX_ADAPT_HI=${GPU_ADAPT_HI:-$hi}
+	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=${GPU_ADAPT_COST:-1} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95}"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
 }
@@ -821,7 +825,8 @@ read -r -d '' GUARD_FN <<'EOF' || true
 # (default 600), until no suite offer has waited in the last GPU_WAITER_FRESH_S (180): a stream of exclusive jobs can no
 # longer keep the gate shut for the suites queued behind it. fair_pos prints a line per exclusive job: position, age.
 fair_dir() { local d=$HOME/gpu/.waiters; mkdir -p "$d" 2>/dev/null; echo "$d"; }
-fair_name() { printf '%s.%s' "$1" "$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' _ | cut -c1-80)"; }
+# The offer's "since HH:MM:SS" changes on every retry and is left out; the checksum keeps commands apart past the cut.
+fair_name() { local w=${2/ since [0-9][0-9]:[0-9][0-9]:[0-9][0-9]/}; printf '%s.%s.%s' "$1" "$(printf '%s' "$w" | tr -c 'A-Za-z0-9._-' _ | cut -c1-80)" "$(printf '%s' "$w" | cksum | cut -d' ' -f1)"; }
 fair_mark() { local d; d=$(fair_dir); touch "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
 fair_clear() { local d; d=$(fair_dir); rm -f "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
 fair_live_excl() { find "$1" -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | sort -t. -k2,2n -k3,3n; }
@@ -1920,7 +1925,7 @@ EOF
 # state is ok, mem (free slots but not the memory beyond the reserve), gpu (an exclusive GPU job holds it), gate (one is waiting), person (the desktop
 # guard), or full. Used to send a job to the box with the most room, and by `capacity`/`status`.
 box_capacity() {
-	"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
+	"${SSHQ[@]}" "bash -c $(printf '%q' "GPU_ADAPT_HI=$BOX_ADAPT_HI"$'\n'"$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
 slots=$1 guard=$2 reserve=$3 need=$4 adapt=$5 cost=$6; free=0; state=ok
 # 2026-12-05: a dead disk under ~/gpu (PH sdb I/O errors) made every lock open fail, which read as state gpu, 0/64
 # slots and blank running lines. A failing write probe is state io: the box is out, not busy.
@@ -2158,12 +2163,25 @@ offer_try() {
 	else offer_on "$down" "${UW_REST[0]}" "${UW_ENV[@]}" "${UW_REST[@]:1}"; fi
 }
 
+# A box that answered "BUSY adaptive" is full for every job (one cost), so the other waiters on this host skip the ssh for
+# GPU_BUSY_CACHE_S (5) seconds (2026-12-21: 12882 logins to ph in an hour, 9 MaxStartups drops). 0 = always ask.
+busy_file() { echo "${GPU_CACHE_DIR:-$HOME/.cache/gpu}/busy.$1"; }
+busy_mark() { local f; f=$(busy_file "$1"); mkdir -p "${f%/*}" 2>/dev/null && : > "$f" 2>/dev/null || true; }
+busy_fresh() {
+	local t; t=$(stat -c %Y "$(busy_file "$1")" 2>/dev/null) || return 1
+	(( $(date +%s) - t < ${GPU_BUSY_CACHE_S:-5} ))
+}
+
 # One offer to the current box (set_box); runs in a subshell, so `exit` ends just this try.
 offer_on() {
 	local down=$1; shift
 	who="$(whoami)@$(hostname -s) since $(date +%H:%M:%S): $project: $*"
 	local need_gb; need_gb=$(learned_need_gb "$*")
 	trap '' PIPE  # a box that vanishes mid-handshake is a 75, not a SIGPIPE death
+	if busy_fresh "$BOX"; then
+		[[ ${GPU_OFFER_VERBOSE:-0} != 1 ]] || echo "gpu.sh: $BOX said it was busy a moment ago; back to the local queue" >&2
+		exit 75
+	fi
 	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
@@ -2184,6 +2202,7 @@ offer_on() {
 		echo "gpu.sh: WARN $BOX did not answer in time (miss $miss in a row; skipped from ${GPU_DOWN_AFTER:-2}); not running it there" >&2
 	else rm -f "$down"; fi
 	# GPU_OFFER_VERBOSE=1 says why a box said no (heavy offers every 15 s, so it is quiet by default).
+	[[ $reply != "BUSY adaptive:"* ]] || busy_mark "$BOX"
 	[[ $reply == OK* ]] || back_to_queue "$([[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] && echo "$BOX: ${reply:-no answer}")"
 	# The workspace the box picked: <project>, or <project>~N when another copy of this tree runs there.
 	local wsid=${reply#OK}; wsid=${wsid# }; : "${wsid:=$project}"
