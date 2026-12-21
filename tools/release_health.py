@@ -355,6 +355,15 @@ def compat_addons(log):
     return out
 
 
+def newest_released_server_run(tags_desc, fetch, limit=15):
+    """First Release run of the newest server tag (tags newest first) that has one; a tag with no run was never released."""
+    for t in tags_desc[:limit]:
+        r = fetch(t)
+        if r:
+            return r
+    return None
+
+
 def newest_green_server(sslug):
     """Newest gs-server-deploy v* tag whose Release run succeeded: the server players are on now."""
     runs = gh_json("repos/%s/actions/workflows/release.yml/runs?status=success&per_page=50" % sslug).get("workflow_runs") or []
@@ -456,9 +465,11 @@ def cmd_repo(a):
         if uses:
             sd = os.path.join(a.root, SERVER)
             clf.git(sd, "fetch", "-q", "--tags", "origin")
-            stag = "v" + max((t[1:] for t in (clf.git(sd, "tag", "--list", "v*") or "").split()
-                              if re.fullmatch(r"v\d+\.\d+\.\d+", t)), key=clf.vkey, default="0.0.0")
-            srun = newest_run(sslug, stag)
+            ltags = sorted((t for t in (clf.git(sd, "tag", "--list", "v*") or "").split()
+                            if re.fullmatch(r"v\d+\.\d+\.\d+", t)), key=clf.vkey, reverse=True)
+            # a local tag with no Release run was pinned but never released (failed Web shell runs): skip it and judge
+            # the newest tag that has a Release run (a red or running one stays red)
+            srun = newest_released_server_run(ltags, lambda t: newest_run(sslug, t))
     except Exception as e:
         print("RED %s: cannot read Release state (%s); not tagging blind" % (slug, str(e)[:120])); return 1
     sup = False

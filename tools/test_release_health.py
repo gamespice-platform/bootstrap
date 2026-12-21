@@ -169,6 +169,14 @@ class Repo(unittest.TestCase):
                "2026-12-12T20:01:40Z   FAIL  needs gs_ui API level 32; the server at v0.1.195 locks ...\n")
         self.assertEqual(rh.compat_addons(log), ["gs_core", "gs_ui"])
 
+    def test_server_run_skips_tags_without_release_run(self):
+        runs = {"v0.1.206": run("v0.1.206", "success", 5)}
+        got = rh.newest_released_server_run(["v0.1.212", "v0.1.211", "v0.1.206"], runs.get)
+        self.assertEqual(got["tag"], "v0.1.206")
+        self.assertIsNone(rh.newest_released_server_run(["v0.1.212"], runs.get))
+        runs["v0.1.211"] = run("v0.1.211", "failure", 1)
+        self.assertEqual(rh.newest_released_server_run(["v0.1.212", "v0.1.211", "v0.1.206"], runs.get)["conclusion"], "failure")
+
     def test_judges_server(self):
         self.assertTrue(rh.judges_server("    with:\n      pack: true\n"))
         self.assertTrue(rh.judges_server("      server-compat: true\n"))
