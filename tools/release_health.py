@@ -206,14 +206,19 @@ def file_nightly(key, reds, hours):
     body = ("Releases red for more than %g h (tools/release_health.py stale). A red Release on a tag is a prod incident: "
             "read the failing step's log, fix the cause, re-run or re-tag. Never explain it away as 'stale server'.\n\n%s"
             % (hours, "\n".join(reds)))
-    have = subprocess.run(["nightly", "show", key], capture_output=True, text=True)
-    if have.returncode == 0:
-        subprocess.run(["nightly", "note", key, body], capture_output=True, text=True)
-        subprocess.run(["nightly", "set", key, "--status", "open", "--top"], capture_output=True, text=True)
+    def nightly(*args):
+        r = subprocess.run(["nightly", *args], capture_output=True, text=True)
+        if r.returncode:
+            print("release_health: nightly %s failed: %s" % (args[0], (r.stderr or r.stdout).strip()[:200]), file=sys.stderr)
+        return r.returncode == 0
+
+    if subprocess.run(["nightly", "show", key], capture_output=True, text=True).returncode == 0:
+        nightly("note", key, body)
+        nightly("set", key, "--status", "queue", "--top")  # back in the queue: a closed item with a new red set is work again
     else:
-        subprocess.run(["nightly", "add", "--key", key, "--kind", "issue", "--top", "--title",
-                        "Stale red Releases: %d repo(s) red > %g h" % (len(reds), hours), "--body", body,
-                        "--done-when", "tools/release_health.py stale exits 0"], capture_output=True, text=True)
+        nightly("add", "--key", key, "--kind", "issue", "--top", "--title",
+                "Stale red Releases: %d repo(s) red > %g h" % (len(reds), hours), "--body", body,
+                "--done-when", "tools/release_health.py stale exits 0")
 
 
 def pack_levels(root, pack, version):

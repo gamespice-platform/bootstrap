@@ -1,7 +1,8 @@
 """Run: python3 -m unittest discover -s tools -p 'test_release_health.py'
 
 Every case is a state seen in the 2026-12-10 incident (prod_incidents.json pack-release-red-2026-12)."""
-import os, sys, unittest
+import contextlib, io, os, sys, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(__file__))
 import release_health as rh
 
@@ -181,6 +182,35 @@ class Repo(unittest.TestCase):
         self.assertTrue(rh.judges_server("    with:\n      pack: true\n"))
         self.assertTrue(rh.judges_server("      server-compat: true\n"))
         self.assertFalse(rh.judges_server("      godot: true\n"))
+
+
+class FileNightly(unittest.TestCase):
+    """The nightly CLI's statuses are inbox, queue, active, review, done, wontfix: 'open' was refused silently."""
+
+    def file(self, show_rc, fail=()):
+        calls = []
+
+        def fake(cmd, **_):
+            calls.append(cmd[1:])
+            rc = show_rc if cmd[1] == "show" else int(cmd[1] in fail)
+            return rh.subprocess.CompletedProcess(cmd, rc, "", "bad status" if rc else "")
+        err = io.StringIO()
+        with mock.patch.object(rh.subprocess, "run", fake), contextlib.redirect_stderr(err):
+            rh.file_nightly("k", ["STALE RED a v1 x"], 6)
+        return calls, err.getvalue()
+
+    def test_known_item_is_requeued(self):
+        calls, err = self.file(0)
+        self.assertEqual(calls[-1], ["set", "k", "--status", "queue", "--top"])
+        self.assertEqual(err, "")
+
+    def test_new_item_has_done_when(self):
+        calls, _ = self.file(1)
+        self.assertEqual(calls[-1][0], "add")
+        self.assertIn("--done-when", calls[-1])
+
+    def test_a_refused_write_is_reported(self):
+        self.assertIn("nightly set failed: bad status", self.file(0, fail=("set",))[1])
 
 
 if __name__ == "__main__":
