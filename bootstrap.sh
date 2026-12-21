@@ -15,6 +15,7 @@
 #   ./bootstrap.sh --play-export fc [args]  start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); args after the name go to the game and win (+bot_quota 16 --map dm_atrium)
 #   ./bootstrap.sh --links --copy  copy the addons instead of linking them
 #   GS_NATIVES=none ./bootstrap.sh skip the native libraries a game pins (# bootstrap-natives:); GDScript runs
+#   GS_NATIVES=pinned ./bootstrap.sh  take every library from the pinned release; by default a gs-sim checkout on main gets main's CI build
 #   ./bootstrap.sh --ssh           clone over SSH (to push from this machine); HTTPS is the default
 #   ./bootstrap.sh --only fc,wipeout   only these, plus the addon and map repos they need
 #   ./bootstrap.sh --no-stores              skip the raw art stores (about 1.6 GB, fetched once and kept); maps draw low-detail art
@@ -936,6 +937,9 @@ sync_repo() {
 # `--links --copy` has to be re-run after pulling; that is why it is not the
 # default.
 COPY_ADDONS=0
+# Lets fetch_natives follow a sim checkout on main. Set here, so a script that lifts the function
+# (gs-server-deploy) stays on the pinned release.
+BOOTSTRAP_MAIN_NATIVES=1
 LINKS_MADE=0
 LINKED_PROJECTS=0
 
@@ -1038,6 +1042,13 @@ link_addons() {
 # this platform, or offline: a warning, and the GDScript twins run. GS_NATIVES=none
 # skips the lot; GS_NATIVES_BASE replaces https://github.com/gamespice-platform.
 #
+# Main: the addon scripts come from the checkout, so while a gs-sim checkout is on main
+# its library comes from main too: gs-sim CI publishes every platform of a green main
+# build as one commit at refs/natives/main (not a release, not a tag). It is fetched
+# again when that build's commit or checksum changes (stamp "main-<commit>.<sha> <platform>").
+# If it cannot be fetched: a warning, and the pinned release. GS_NATIVES=pinned keeps to
+# the pin; exports put the pinned library back first.
+#
 # An optional third field names the library directory inside the addon when it is not
 # bin/ -- GameSpice Net's runtime-loaded snapshot core keeps its flat, Godot-named files in
 # native/bin/ ("# bootstrap-natives: GameSpice Net v0.1.29 native/bin"). The stamp goes there,
@@ -1078,6 +1089,7 @@ native_platform() {
 
 fetch_natives() {
     local proj="$1" repo tag addon libdir lib plat dir stamp base tmp sums file want got
+    local src sources remote raw sha commit id label other gone
     [ "${GS_NATIVES:-}" = none ] && return 0
     plat="$(native_platform)" || return 0
     while IFS=$'\t' read -r repo tag addon libdir; do
@@ -1092,37 +1104,76 @@ fetch_natives() {
         if [ ! -f "$stamp" ] && [ -f "$lib/.natives" ] && [ "$(cut -d' ' -f2 "$lib/.natives")" = "$plat" ]; then
             cp "$lib/.natives" "$stamp"
         fi
-        [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$tag $plat" ] && continue
         if [ ! -f "$stamp" ] && native_built_here "$lib" "$plat"; then
             say "$proj" "${DIM}natives: keeps the $addon library built here ($plat)${OFF}"; continue
         fi
-        # The organisation names its repositories without the gs- prefix; a named base keeps the directory name.
-        if [ -n "${GS_NATIVES_BASE:-}" ]; then base="${GS_NATIVES_BASE:-}/$repo/releases/download/$tag"
-        else base="https://github.com/gamespice-platform/${repo#gs-}/releases/download/$tag"; fi
+        sources=pinned
+        if [ "${BOOTSTRAP_MAIN_NATIVES:-}" = 1 ] && [ "${GS_NATIVES:-}" != pinned ] && [ "${repo#gs-}" = sim ] \
+            && [ -e "$dir/.git" ] && [ "$(git -C "$dir" symbolic-ref -q --short HEAD 2>/dev/null)" = main ]; then
+            sources="main pinned"
+        fi
         tmp="$(mktemp -d)"
-        if ! sums="$(curl -fsSL "$base/SHA256SUMS.natives" 2>/dev/null)"; then
-            warn "$proj" "natives: no $repo $tag release to fetch (GDScript runs, slower)"; rm -rf "$tmp"; continue
-        fi
-        read -r want file <<< "$(awk -v p="-$plat.zip" 'substr($2, length($2)-length(p)+1)==p {print $1, $2; exit}' <<< "$sums")"
-        if [ -z "$file" ]; then
-            warn "$proj" "natives: $repo $tag has no $plat library (GDScript runs, slower)"; rm -rf "$tmp"; continue
-        fi
-        if ! curl -fsSL -o "$tmp/$file" "$base/$file"; then
-            warn "$proj" "natives: could not download $file (GDScript runs, slower)"; rm -rf "$tmp"; continue
-        fi
-        got="$( (sha256sum "$tmp/$file" 2>/dev/null || shasum -a 256 "$tmp/$file") | cut -d' ' -f1)"
-        if [ "$got" != "$want" ]; then
-            err "$proj" "natives: $file checksum mismatch, not installed"; rm -rf "$tmp"; continue
-        fi
-        rm -rf "${lib:?}/$plat"
-        if command -v unzip >/dev/null 2>&1; then unzip -qo "$tmp/$file" -d "$dir"
-        else python3 -m zipfile -e "$tmp/$file" "$dir"; fi \
-            || { err "$proj" "natives: could not unpack $file"; rm -rf "$tmp"; continue; }
-        chmod +x "$lib/$plat/"* 2>/dev/null
-        mkdir -p "$lib" && echo "$tag $plat" > "$stamp"
+        # The first source that serves wins; a failed one falls through to the next.
+        for src in $sources; do
+            if [ "$src" = main ]; then
+                other="; falling back to the pinned $tag"
+                # The organisation names its repositories without the gs- prefix; a named base keeps the directory name.
+                if [ -n "${GS_NATIVES_BASE:-}" ]; then remote="$GS_NATIVES_BASE/$repo"; raw="$remote/raw"
+                else remote="https://github.com/gamespice-platform/${repo#gs-}"; raw="https://raw.githubusercontent.com/gamespice-platform/${repo#gs-}"; fi
+                sha="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$remote" refs/natives/main 2>/dev/null | cut -f1)"
+                if [ -z "$sha" ] || ! commit="$(curl -fsSL "$raw/$sha/COMMIT" 2>/dev/null)"; then
+                    warn "$proj" "natives: could not fetch main's $repo library$other"; continue
+                fi
+                base="$raw/$sha"; label="main ${commit:0:12}"
+            else
+                other=" (GDScript runs, slower)"
+                [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$tag $plat" ] && break
+                if [ -n "${GS_NATIVES_BASE:-}" ]; then base="$GS_NATIVES_BASE/$repo/releases/download/$tag"
+                else base="https://github.com/gamespice-platform/${repo#gs-}/releases/download/$tag"; fi
+                label="$tag"
+            fi
+            if ! sums="$(curl -fsSL "$base/SHA256SUMS.natives" 2>/dev/null)"; then
+                warn "$proj" "natives: no $repo $label release to fetch$other"; continue
+            fi
+            read -r want file <<< "$(awk -v p="-$plat.zip" 'substr($2, length($2)-length(p)+1)==p {print $1, $2; exit}' <<< "$sums")"
+            if [ -z "$file" ]; then
+                warn "$proj" "natives: $repo $label has no $plat library$other"; continue
+            fi
+            id="$tag"
+            if [ "$src" = main ]; then
+                id="main-${commit:0:12}.${want:0:8}"
+                [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$id $plat" ] && break
+            fi
+            if ! curl -fsSL -o "$tmp/$file" "$base/$file"; then
+                warn "$proj" "natives: could not download $file$other"; continue
+            fi
+            got="$( (sha256sum "$tmp/$file" 2>/dev/null || shasum -a 256 "$tmp/$file") | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+                err "$proj" "natives: $file checksum mismatch, not installed"; continue
+            fi
+            gone=0; rm -rf "${lib:?}/$plat" || gone=1
+            if [ "$gone" = 0 ]; then
+                if command -v unzip >/dev/null 2>&1; then unzip -qo "$tmp/$file" -d "$dir" || gone=1
+                else python3 -m zipfile -e "$tmp/$file" "$dir" || gone=1; fi
+            fi
+            [ "$gone" = 0 ] || { err "$proj" "natives: could not unpack $file"; continue; }
+            chmod +x "$lib/$plat/"* 2>/dev/null
+            mkdir -p "$lib" && echo "$id $plat" > "$stamp"
+            ok "$proj" "natives: $repo $label ($plat) installed into $repo/addons/$addon"
+            break
+        done
         rm -rf "$tmp"
-        ok "$proj" "natives: $repo $tag ($plat) installed into $repo/addons/$addon"
     done <<< "$(natives_for "$proj")"
+}
+
+# True when a library fetched from main is installed for a game.
+main_natives_installed() {
+    local repo tag addon libdir
+    while IFS=$'\t' read -r repo tag addon libdir; do
+        [ -n "$repo" ] || continue
+        grep -qs '^main-' "$PROJECTS_DIR/$(on_disk "$repo")/addons/$addon/${libdir:-bin}"/.natives-* && return 0
+    done <<< "$(natives_for "$1")"
+    return 1
 }
 
 # A project may also need a CONTENT directory from another repository: game-airdrift's
@@ -1807,10 +1858,14 @@ export_game() {
     proj="$(resolve_game "$want")" || { echo "${RED}no such game: $want${OFF}" >&2; list_games >&2; return 2; }
     dir="$PROJECTS_DIR/$proj"
     [ -d "$dir" ] || { echo "${RED}$proj is not cloned yet. Run ./bootstrap.sh first.${OFF}" >&2; return 2; }
+    local had_main=0
+    main_natives_installed "$proj" && had_main=1
     # A subshell, so its trap puts the folders back on every way out, Ctrl-C included.
     ( trap 'restore_map_folders "$dir"' EXIT; trap 'exit 130' INT TERM; hide_map_folders "$dir"; export_game_run "$want" )
     rc=$?
     restore_map_folders "$dir"
+    # The export put the pinned library in; playing from the project goes back to main's.
+    [ "$had_main" = 0 ] || fetch_natives "$proj"
     return $rc
 }
 
@@ -1823,6 +1878,15 @@ export_game_run() {
     tag="$(godot_tag "$bin")" || { echo "${RED}could not read the version of $bin, so no matching export templates${OFF}" >&2; return 1; }
     template="$(get_export_templates "$tag")" || return 1
     set_export_preset "$dir" "$EXPORT_PRESET" "$template" || return 1
+
+    # An export ships the pinned release's library, never main's.
+    if main_natives_installed "$proj"; then
+        BOOTSTRAP_MAIN_NATIVES=0 fetch_natives "$proj"
+        if main_natives_installed "$proj"; then
+            echo "${RED}$proj: main's native library is still installed and the pinned release's could not be fetched (network, or GS_NATIVES=none). Not exporting.${OFF}" >&2
+            return 1
+        fi
+    fi
 
     # A native library is exported only when it is in the project; without it the game
     # runs its GDScript twins, which is a different thing to measure.

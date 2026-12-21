@@ -19,6 +19,7 @@
         .\bootstrap.ps1 -Only 'mg-*' -NoDeps    only these, and nothing they need
         .\bootstrap.ps1 -NoStores              do not fetch the raw art stores (about 1.6 GB, once, kept); maps draw low-detail art. Or $env:GS_STORES_FROM = 'none'
         $env:GS_NATIVES = 'none'               skip the native libraries a game pins (# bootstrap-natives: in its .gitignore); GDScript runs
+        $env:GS_NATIVES = 'pinned'             take every library from the pinned release; by default a gs-sim checkout on main gets main's CI build
         .\bootstrap.ps1 -FullClones            clone asset repos (*-maps, *-pack, projects.tsv's bootstrap-blobless list) with full history too; by default they are blobless (fetched on demand), several times faster
         .\bootstrap.ps1 -FetchJobs N          content downloads in flight at once (default 8; 0 = unlimited, 1 = one at a time)
         .\bootstrap.ps1 -Jobs N                repositories synced and games imported at most N at once (default: the CPU count; 1 = one at a time)
@@ -139,6 +140,9 @@ param(
 $ProgressPreference = 'SilentlyContinue'
 
 $ErrorActionPreference = 'Continue'
+# Lets Fetch-Natives follow a sim checkout on main. Set here, so a script that lifts the function
+# (gs-server-deploy) stays on the pinned release.
+$script:mainNatives = $true
 # Environment, not parameters: the parallel sync's runspaces (and the fetcher) see these, not script variables.
 if ($FullClones) { $env:GS_FULL_CLONES = '1' }
 if ($FetchJobs -ge 0) { $env:GS_FETCH_JOBS = "$FetchJobs" }
@@ -1169,7 +1173,9 @@ function Link-Addons ($proj) {
 # reasoning: the release's zip for this machine, checksum checked, unpacked at the addon
 # repository's root before the links (so a copy carries it), a stamp to skip it next
 # time, a local build kept, and a warning (GDScript runs) when there is none.
-# $env:GS_NATIVES = 'none' skips it; $env:GS_NATIVES_BASE replaces the GitHub base.
+# While a gs-sim checkout is on main the library comes from main's CI build (refs/natives/main),
+# refreshed when its commit or checksum changes, with the pinned release as the fallback.
+# $env:GS_NATIVES = 'none' skips it, 'pinned' keeps to the pin; $env:GS_NATIVES_BASE replaces the GitHub base.
 # An optional third field is the library directory inside the addon (default bin):
 # "# bootstrap-natives: GameSpice Net v0.1.29 native/bin" for GameSpice Net's runtime-loaded core.
 function Get-NativesFor ($proj) {
@@ -1211,6 +1217,13 @@ function Fetch-Natives ($proj) {
     if ($env:GS_NATIVES -eq 'none') { return }
     $plat = Get-NativePlatform
     $root = if ($env:GS_NATIVES_BASE) { $env:GS_NATIVES_BASE } else { 'https://github.com/gamespice-platform' }
+    $followMain = [bool](Get-Variable -Name mainNatives -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
+    # A raw file or release asset as text.
+    function Get-NativeText ($uri) {
+        $c = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $uri -ErrorAction Stop).Content
+        if ($c -is [byte[]]) { $c = [System.Text.Encoding]::UTF8.GetString($c) }
+        return $c
+    }
     foreach ($n in @(Get-NativesFor $proj)) {
         $n.Repo = Get-OnDisk $n.Repo
         $dir = Join-Path $projectsDir $n.Repo
@@ -1225,39 +1238,80 @@ function Fetch-Natives ($proj) {
         if (-not (Test-Path $stamp) -and (Test-Path $old) -and (((Get-Content $old -Raw).Trim() -split ' ')[1] -eq $plat)) {
             Copy-Item $old $stamp
         }
-        $want = "$($n.Tag) $plat"
-        if ((Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq $want)) { continue }
         $platDir = Join-Path $libDir $plat
         if (-not (Test-Path $stamp) -and (Test-NativeBuiltHere $libDir $plat)) {
             Say $proj "natives: keeps the $($n.Addon) library built here ($plat)" 'DarkGray'; continue
         }
         # The organisation names its repositories without the gs- prefix; a named base keeps the directory name.
         $repoName = if ($env:GS_NATIVES_BASE) { $n.Repo } else { $n.Repo -replace '^gs-', '' }
-        $base = "$root/$repoName/releases/download/$($n.Tag)"
-        try { $sums = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$base/SHA256SUMS.natives").Content }
-        catch { Warn $proj "natives: no $($n.Repo) $($n.Tag) release to fetch (GDScript runs, slower)"; continue }
-        if ($sums -is [byte[]]) { $sums = [System.Text.Encoding]::UTF8.GetString($sums) }
-        $hit = $null
-        foreach ($l in ($sums -split "`n")) {
-            $f = $l.Trim() -split '\s+'
-            if ($f.Count -ge 2 -and $f[1].EndsWith("-$plat.zip")) { $hit = $f; break }
+        $sources = @('pinned')
+        if ($followMain -and $env:GS_NATIVES -ne 'pinned' -and ($n.Repo -replace '^gs-', '') -eq 'sim' -and (Test-Path (Join-Path $dir '.git')) -and
+            ((git -C $dir symbolic-ref -q --short HEAD) -eq 'main')) { $sources = @('main', 'pinned') }
+        # The first source that serves wins; a failed one falls through to the next.
+        foreach ($src in $sources) {
+            $commit = ''
+            if ($src -eq 'main') {
+                $other = "; falling back to the pinned $($n.Tag)"
+                $raw = if ($env:GS_NATIVES_BASE) { "$root/$repoName/raw" } else { "https://raw.githubusercontent.com/gamespice-platform/$repoName" }
+                $prompt = $env:GIT_TERMINAL_PROMPT
+                try {
+                    $env:GIT_TERMINAL_PROMPT = '0'
+                    $sha = ("$(git ls-remote "$root/$repoName" refs/natives/main)" -split '\s+')[0]
+                    if (-not $sha) { throw 'no refs/natives/main' }
+                    $base = "$raw/$sha"
+                    $commit = (Get-NativeText "$base/COMMIT").Trim()
+                } catch { Warn $proj "natives: could not fetch main's $($n.Repo) library$other"; continue }
+                finally { $env:GIT_TERMINAL_PROMPT = $prompt }
+                $label = "main $($commit.Substring(0, 12))"
+            } else {
+                $other = ' (GDScript runs, slower)'
+                if ((Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq "$($n.Tag) $plat")) { break }
+                $base = "$root/$repoName/releases/download/$($n.Tag)"
+                $label = $n.Tag
+            }
+            try { $sums = Get-NativeText "$base/SHA256SUMS.natives" }
+            catch { Warn $proj "natives: no $($n.Repo) $label release to fetch$other"; continue }
+            $hit = $null
+            foreach ($l in ($sums -split "`n")) {
+                $f = $l.Trim() -split '\s+'
+                if ($f.Count -ge 2 -and $f[1].EndsWith("-$plat.zip")) { $hit = $f; break }
+            }
+            if (-not $hit) { Warn $proj "natives: $($n.Repo) $label has no $plat library$other"; continue }
+            $id = $n.Tag
+            if ($src -eq 'main') {
+                $id = "main-$($commit.Substring(0, 12)).$($hit[0].Substring(0, 8))"
+                if ((Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq "$id $plat")) { break }
+            }
+            $zip = Join-Path ([System.IO.Path]::GetTempPath()) $hit[1]
+            Say $proj "natives: downloading $($hit[1])" 'DarkGray'
+            try { Invoke-GSDownload "$base/$($hit[1])" $zip -Name $proj }
+            catch { Warn $proj "natives: could not download $($hit[1]): $($_.Exception.Message)$other"; continue }
+            if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $hit[0].ToLower()) {
+                Remove-Item -Force $zip; Err $proj "natives: $($hit[1]) checksum mismatch, not installed"; continue
+            }
+            try {
+                # A running game or editor holds the DLL open: no stamp then, so the next run retries.
+                if (Test-Path $platDir) { Remove-Item -Recurse -Force $platDir -ErrorAction Stop }
+                Expand-Archive -Force -Path $zip -DestinationPath $dir -ErrorAction Stop
+            } catch { Remove-Item -Force $zip; Err $proj "natives: could not unpack $($hit[1]) (close Godot and the game, then run again)"; continue }
+            Remove-Item -Force $zip
+            New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+            Set-Content -Path $stamp -Value "$id $plat" -NoNewline
+            Ok $proj "natives: $($n.Repo) $label ($plat) installed into $($n.Repo)/addons/$($n.Addon)"
+            break
         }
-        if (-not $hit) { Warn $proj "natives: $($n.Repo) $($n.Tag) has no $plat library (GDScript runs, slower)"; continue }
-        $zip = Join-Path ([System.IO.Path]::GetTempPath()) $hit[1]
-        Say $proj "natives: downloading $($hit[1])" 'DarkGray'
-        try { Invoke-GSDownload "$base/$($hit[1])" $zip -Name $proj }
-        catch { Warn $proj "natives: could not download $($hit[1]): $($_.Exception.Message) (GDScript runs, slower)"; continue }
-        if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $hit[0].ToLower()) {
-            Remove-Item -Force $zip; Err $proj "natives: $($hit[1]) checksum mismatch, not installed"; continue
-        }
-        if (Test-Path $platDir) { Remove-Item -Recurse -Force $platDir }
-        try { Expand-Archive -Force -Path $zip -DestinationPath $dir }
-        catch { Remove-Item -Force $zip; Err $proj "natives: could not unpack $($hit[1])"; continue }
-        Remove-Item -Force $zip
-        New-Item -ItemType Directory -Force -Path $libDir | Out-Null
-        Set-Content -Path $stamp -Value $want -NoNewline
-        Ok $proj "natives: $($n.Repo) $($n.Tag) ($plat) installed into $($n.Repo)/addons/$($n.Addon)"
     }
+}
+
+# True when a library fetched from main is installed for a game.
+function Test-MainNativesInstalled ($proj) {
+    foreach ($n in @(Get-NativesFor $proj)) {
+        $libDir = Join-Path (Join-Path (Join-Path $projectsDir (Get-OnDisk $n.Repo)) "addons\$($n.Addon)") $n.LibDir
+        foreach ($s in @(Get-ChildItem $libDir -File -Force -Filter '.natives-*' -ErrorAction SilentlyContinue)) {
+            if ((Get-Content $s.FullName -Raw) -like 'main-*') { return $true }
+        }
+    }
+    return $false
 }
 
 # A CONTENT directory from another repository, declared in the project's .gitignore as a
@@ -2007,9 +2061,14 @@ function Export-Game ($want) {
     if (-not $proj) { Write-Host "no such game: $want" -ForegroundColor Red; List-Games; return $false }
     $dir = Join-Path $projectsDir $proj
     if (-not (Test-Path $dir)) { Write-Host "$proj is not cloned yet. Run .\bootstrap.ps1 first." -ForegroundColor Red; return $false }
+    $hadMain = Test-MainNativesInstalled $proj
     # try/finally puts the folders back on every way out, Ctrl-C included.
     try { Hide-MapFolders $dir; return (Export-GameRun $want $proj $dir) }
-    finally { Restore-MapFolders $dir }
+    finally {
+        Restore-MapFolders $dir
+        # The export put the pinned library in; playing from the project goes back to main's.
+        if ($hadMain) { Fetch-Natives $proj | Out-Host }
+    }
 }
 
 # build_id.json and natives_id.json: what an exported build reports about itself. The .natives-<platform> stamp is a
@@ -2049,6 +2108,16 @@ function Export-GameRun ($want, $proj, $dir) {
     $template = Get-ExportTemplates $tag
     if (-not $template) { return $false }
     if (-not (Set-ExportPreset $dir $script:exportPreset $template)) { return $false }
+
+    # An export ships the pinned release's library, never main's.
+    if (Test-MainNativesInstalled $proj) {
+        $script:mainNatives = $false
+        try { Fetch-Natives $proj | Out-Host } finally { $script:mainNatives = $true }
+        if (Test-MainNativesInstalled $proj) {
+            Err 'export' "$proj`: main's native library is still installed and the pinned release's could not be fetched (network, a running game, or `$env:GS_NATIVES = 'none'). Not exporting."
+            return $false
+        }
+    }
 
     # A native library is exported only when it is in the project; without it the game
     # runs its GDScript twins, which is a different thing to measure.

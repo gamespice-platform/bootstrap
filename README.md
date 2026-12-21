@@ -149,7 +149,7 @@ There are no hard-coded lists in the scripts, because lists in several places go
 | A project's `.gitignore`, `/addons/<name>` lines | The addons that project needs. |
 | `# bootstrap-link: <repo>/<path>` above an ignored path | A content folder from another repository. |
 | `# bootstrap-optional` above an addon line | An optional pack. Linked by default, skipped with `--min`. |
-| `# bootstrap-natives: <repo> <tag>` above an addon line | A native library. Bootstrap fetches that release and checks its `SHA256SUMS` before linking. |
+| `# bootstrap-natives: <repo> <tag>` above an addon line | A native library. Bootstrap fetches that release and checks its `SHA256SUMS` before linking. A gs-sim checkout on main gets main's CI build (`refs/natives/main`) instead; `GS_NATIVES=pinned` keeps the release, and exports always use it. |
 
 `gs-workbench` is in `projects.tsv` and is linked into every game and `gs-game-template`.
 

@@ -7,7 +7,7 @@ set -u
 H="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0; fail=0
 ok_() { if [ "$2" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
-for f in gi_path natives_for native_platform native_built_here fetch_natives; do eval "$(sed -n "/^$f() {/,/^}/p" "$H/bootstrap.sh")"; done
+for f in gi_path natives_for native_platform native_built_here fetch_natives main_natives_installed; do eval "$(sed -n "/^$f() {/,/^}/p" "$H/bootstrap.sh")"; done
 say() { :; }; ok() { :; }; warn() { WARNED="$2"; }; err() { ERRED="$2"; fail_=1; }
 on_disk() { echo "$1"; }   # no renamed repositories here
 DIM=; OFF=; PLAN_FROM=
@@ -65,6 +65,39 @@ native_platform() { echo macos-arm64; }; fetch_natives game-x; native_platform()
 # An old single stamp naming this platform is adopted, not re-downloaded.
 rm "$SB"/.natives-*; echo "v9.9.9 macos-arm64" > "$SB/.natives"; native_platform() { echo macos-arm64; }; WARNED=; ERRED=; fetch_natives game-x
 [ -z "$WARNED$ERRED" ] && [ "$(cat "$SB/.natives-macos-arm64")" = "v9.9.9 macos-arm64" ]; ok_ "an old single stamp is adopted" $?
+# main: a sim checkout on main takes the build published at refs/natives/main.
+SIM="$PROJECTS_DIR/gs-sim"; SB="$SIM/addons/gs_sim/bin"; rm -rf "$SB" "$R"/*
+native_platform() { echo linux-x86_64; }; plat=linux-x86_64
+git init -q -b main "$SIM"
+pin_zip() { rm -rf "$T/z4"; mkdir -p "$T/z4/addons/gs_sim/bin/$plat"; echo "$1" > "$T/z4/addons/gs_sim/bin/$plat/libgs_sim.so"; (cd "$T/z4" && python3 -m zipfile -c "$2" addons); }
+pin_zip pinned "$R/gs_sim-9.9.9-$plat.zip"; (cd "$R" && sha256sum ./*.zip | sed 's| \./| |' > SHA256SUMS.natives)
+G="$T/rel/gs-sim"; git init -q --bare "$G"; tree="$(git -C "$G" mktree </dev/null)"
+publish() { # <source commit> <contents>: a ref whose raw files are served beside it
+    local c d; c="$(echo "$1" | GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C "$G" commit-tree "$tree")"
+    git -C "$G" update-ref refs/natives/main "$c"; d="$G/raw/$c"; mkdir -p "$d"; echo "$1" > "$d/COMMIT"
+    pin_zip "$2" "$d/gs_sim-0.0.0-main.g${1:0:12}-$plat.zip"; (cd "$d" && sha256sum ./*.zip | sed 's| \./| |' > SHA256SUMS.natives); RAW="$d"
+}
+got() { cat "$SB/$plat/libgs_sim.so"; }; st() { cat "$SB/.natives-$plat"; }
+BOOTSTRAP_MAIN_NATIVES=1
+A=aaaaaaaaaaaa1111; B=bbbbbbbbbbbb2222
+publish $A one; WARNED=; ERRED=; fetch_natives game-x
+[ "$(got)" = one ] && [[ "$(st)" == "main-${A:0:12}."*" $plat" ]] && [ -z "$WARNED$ERRED" ]; ok_ "a checkout on main gets main's library" $?
+rm "$RAW"/*.zip; fetch_natives game-x; [ -z "$WARNED$ERRED" ]; ok_ "an unchanged main build is not downloaded again" $?
+main_natives_installed game-x; ok_ "main_natives_installed sees it" $?
+publish $B two; fetch_natives game-x; [ "$(got)" = two ] && [[ "$(st)" == "main-${B:0:12}."* ]]; ok_ "a new main commit refreshes it" $?
+publish $B three; fetch_natives game-x; [ "$(got)" = three ]; ok_ "a new checksum refreshes it" $?
+GS_NATIVES=pinned fetch_natives game-x; [ "$(got)" = pinned ] && [ "$(st)" = "v9.9.9 $plat" ] && ! main_natives_installed game-x; ok_ "GS_NATIVES=pinned takes the pin" $?
+fetch_natives game-x; BOOTSTRAP_MAIN_NATIVES=0 fetch_natives game-x; [ "$(got)" = pinned ]; ok_ "without the opt-in (export, server deploy) the pin is used" $?
+git -C "$SIM" symbolic-ref HEAD refs/heads/topic; fetch_natives game-x; [ "$(got)" = pinned ]; ok_ "a checkout off main stays pinned" $?
+git -C "$SIM" symbolic-ref HEAD refs/heads/main
+git -C "$G" update-ref -d refs/natives/main; rm "$SB/.natives-$plat"; rm -rf "$SB/$plat"; WARNED=; ERRED=; fetch_natives game-x
+[ "$(got)" = pinned ] && [[ "$WARNED" == *"falling back to the pinned v9.9.9"* ]] && [ -z "$ERRED" ]; ok_ "no main build: warns and takes the pin" $?
+publish $A one; echo corrupt > "$RAW/gs_sim-0.0.0-main.g${A:0:12}-$plat.zip"; ERRED=; fetch_natives game-x
+[ -n "$ERRED" ] && [ "$(got)" = pinned ]; ok_ "a corrupt main download is not installed" $?
+rm "$SB/.natives-$plat"; echo mine > "$SB/$plat/libgs_sim.so"; publish $B two; fetch_natives game-x; [ "$(got)" = mine ]; ok_ "a local build is kept on main too" $?
+[ "$(grep -c 'BOOTSTRAP_MAIN_NATIVES=1' "$H/bootstrap.sh")" = 1 ] && grep -q '^\$script:mainNatives = \$true' "$H/bootstrap.ps1"; ok_ "both bootstraps opt in to main natives" $?
+awk '/^function Export-GameRun/,/^}/' "$H/bootstrap.ps1" | grep -q 'mainNatives = \$false'; ok_ "Export-GameRun puts the pinned library back" $?
+grep -q 'refs/natives/main' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 reads refs/natives/main" $?
 grep -q 'natives-\$plat' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 keeps a stamp per platform" $?
 grep -q 'function Fetch-Natives' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 has Fetch-Natives" $?
 grep -q 'LibDir' "$H/bootstrap.ps1" && grep -q 'function Test-NativeBuiltHere' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 reads the library directory too" $?
