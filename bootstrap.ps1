@@ -31,6 +31,7 @@
         .\bootstrap.ps1 -ZeesGamesMin          every game, base repository + addons only
         .\bootstrap.ps1 mg-wipeout -Min        -Min: no maps, weapon, monster or other content packs
         .\bootstrap.ps1 -WithMaps             also the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB), left out by default; the game fetches a map when it is picked (or $env:GS_FETCH_MAPS = '1')
+        .\bootstrap.ps1 -ImportMaps          with -Play/-PlayExport/-Export: also import the downloaded map folders (default: hidden for the run, restored after; a first import takes minutes, not 20+). Or $env:GS_IMPORT_MAPS = '1'
         .\bootstrap.ps1 -MapGet fc-dm-maps/cp-orange-x3,dm-lava@1.0.1   fetch just those maps into <game>\maps\dev (also --map-get owner/pack/map ...); quote a spec only if it holds a leading @ or a space, `orange_x3@latest` works bare; -MapVersion V; no map = replay maps.dev.lock; -Games G picks the game
         .\bootstrap.ps1 -Plan [selection]      print what would be cloned and linked, change nothing
 
@@ -118,6 +119,7 @@ param(
     [switch]$GetGodot,
     [switch]$Min,
     [switch]$WithMaps,
+    [switch]$ImportMaps,
     [switch]$ZeesGamesMin,
     [switch]$Plan,
     [switch]$TrustDevCa,
@@ -1599,15 +1601,23 @@ function Play-Game ($want) {
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds. Piping to Out-Null makes
     # PowerShell wait for the GUI-subsystem executable to exit.
-    Write-Host "importing $proj" -ForegroundColor Cyan
-    & $bin --headless --path $dir --import 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Host 'the import pass failed; playing anyway' -ForegroundColor Yellow }
+    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev: 1.2 GB, ~190 maps)
+    # are hidden from the import and the run, as -Export does: the game fetches a map from the
+    # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
+    # put back when the game exits. -ImportMaps (or $env:GS_IMPORT_MAPS = '1') leaves them in.
+    try {
+        Hide-MapFolders $dir
+        Write-Host "importing $proj" -ForegroundColor Cyan
+        & $bin --headless --path $dir --import 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host 'the import pass failed; playing anyway' -ForegroundColor Yellow }
 
-    # --offline is what the clients that have a networked mode read to skip it;
-    # the ones that do not have one ignore an unknown user argument. Either way
-    # this needs no server, no GameSpice Cloud and no downloads.
-    Write-Host "$bin --path $dir -- --offline" -ForegroundColor Cyan
-    & $bin --path $dir -- --offline
+        # --offline is what the clients that have a networked mode read to skip it;
+        # the ones that do not have one ignore an unknown user argument. Either way
+        # this needs no server, no GameSpice Cloud and no downloads.
+        Write-Host "$bin --path $dir -- --offline" -ForegroundColor Cyan
+        & $bin --path $dir -- --offline
+    }
+    finally { Restore-MapFolders $dir }
 }
 
 # --- Release export ---------------------------------------------------------
@@ -2237,6 +2247,7 @@ function New-ContentKeys {
 $script:selection = @()
 $script:minMode = [bool]($Min -or $ZeesGamesMin)
 if ($WithMaps) { $env:GS_FETCH_MAPS = '1' }
+if ($ImportMaps) { $env:GS_IMPORT_MAPS = '1' }
 function Add-Selection ($flag, $kind, $list) {
     foreach ($n in @($list | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })) {
         $hit = @(Resolve-Name $n)

@@ -23,6 +23,7 @@
 #   ./bootstrap.sh --fetch-jobs N        content downloads in flight at once (default 8; GS_FETCH_JOBS; 0 = unlimited, 1 = one at a time)
 #   ./bootstrap.sh --jobs N              repositories synced and games imported at once (default: the CPU count; GS_JOBS; 1 = one at a time)
 #   ./bootstrap.sh --map-get owner/pack/map[@ver]  fetch just those maps into <game>/maps/dev (gitignored, kept out of the export), recorded in maps.dev.lock; no map = replay it; --map-version V pins a spec without @; owner/pack = a whole pack; --games G picks the game (default game-fatal-contact)
+#   ./bootstrap.sh --import-maps         with --play/--export: also import the downloaded map folders (default: hidden for the run, restored after; a first import takes minutes, not 20+). Or GS_IMPORT_MAPS=1
 #   ./bootstrap.sh --with-maps           also clone and link the Fatal Contact map packs (fc-dm-maps, fc-surf-dm-maps: 1.2 GB, 187 maps); by default they are left out, the game fetches a map's pack when it is picked (GS_FETCH_MAPS=1). Needed for map editing and the offline map suites
 #   ./bootstrap.sh --import              import every game headless (the editor can crash on a first import); --only narrows it
 #   ./bootstrap.sh --get-godot          download the latest stable Godot into .godot-bin beside this script; with --import, a selection or --discard-generated it carries on (sync, link, then import)
@@ -1390,16 +1391,26 @@ play_game() {
     # game started straight after a pull has the new models' .glb and .import files and no
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds.
-    echo "${CYN}importing $proj${OFF}"
-    local cap=(); command -v timeout >/dev/null && cap=(timeout 900)
-    ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$PROJECTS_DIR/$proj" --import >/dev/null 2>&1 \
-        || echo "${YLW}the import pass failed; playing anyway${OFF}" >&2
+    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev: 1.2 GB, ~190 maps)
+    # are hidden from the import and the run, as --export does: the game fetches a map from the
+    # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
+    # put back when the game exits. --import-maps (or GS_IMPORT_MAPS=1) leaves them in.
+    # A subshell, so the trap restores them on every way out; no exec for the same reason.
+    local dir="$PROJECTS_DIR/$proj"
+    (
+        trap 'restore_map_folders "$dir"' EXIT; trap 'exit 130' INT TERM
+        hide_map_folders "$dir"
+        echo "${CYN}importing $proj${OFF}"
+        cap=(); command -v timeout >/dev/null && cap=(timeout 900)
+        ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" --import >/dev/null 2>&1 \
+            || echo "${YLW}the import pass failed; playing anyway${OFF}" >&2
 
-    # --offline is what the clients that have a networked mode read to skip it;
-    # the ones that do not have one ignore an unknown user argument. Either way
-    # this needs no server, no GameSpice Cloud and no downloads.
-    echo "${CYN}$bin --path $PROJECTS_DIR/$proj -- --offline${OFF}"
-    exec "$bin" --path "$PROJECTS_DIR/$proj" -- --offline "${@:2}"
+        # --offline is what the clients that have a networked mode read to skip it;
+        # the ones that do not have one ignore an unknown user argument. Either way
+        # this needs no server, no GameSpice Cloud and no downloads.
+        echo "${CYN}$bin --path $dir -- --offline${OFF}"
+        "$bin" --path "$dir" -- --offline "${@:2}"
+    )
 }
 
 # --- Single maps (--map-get) -------------------------------------------------
@@ -1919,6 +1930,7 @@ while [ $# -gt 0 ]; do
         --get-godot) GET_GODOT=1 ;;
         --import)  DO_IMPORT=1 ;;
         --with-maps) export GS_FETCH_MAPS=1 ;;
+        --import-maps) export GS_IMPORT_MAPS=1 ;;
         --map-get) MAP_GET=1
                    while [ $# -ge 2 ]; do case "$2" in -*) break ;; *) MAP_SPECS+=("$2"); shift ;; esac; done ;;
         --map-get=*) MAP_GET=1; MAP_SPECS+=("${1#--map-get=}") ;;
