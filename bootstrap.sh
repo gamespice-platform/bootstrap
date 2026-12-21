@@ -1391,7 +1391,7 @@ play_game() {
     # game started straight after a pull has the new models' .glb and .import files and no
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds.
-    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev: 1.2 GB, ~190 maps)
+    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev, worlds, worlds_dm: GBs, ~190 maps)
     # are hidden from the import and the run, as --export does: the game fetches a map from the
     # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
     # put back when the game exits. --import-maps (or GS_IMPORT_MAPS=1) leaves them in.
@@ -1770,13 +1770,13 @@ bundle_runtime_natives() {
 
 # The delivered map folders stay out of the export's import. exclude_filter only keeps them
 # out of the pck: Godot still scans and imports every texture, lightmap and model under
-# res://maps/imported and res://maps/imported_dm (1.2 GB, ~190 maps), which made a first
+# res://maps/imported, res://maps/imported_dm, res://worlds and res://worlds_dm (~190 maps), which made a first
 # import last 15+ minutes for a build that never ships them. So for the import and the export
 # the folders are renamed to a dot-name Godot does not scan (a .gdignore inside would be
 # written into the maps repo's working tree), and renamed back afterwards, whether the
 # export worked or not. GS_IMPORT_MAPS=1 leaves them visible (the import then covers the
 # maps); a game run from source never goes through here.
-MAP_FOLDERS=(maps/imported maps/imported_dm maps/dev)
+MAP_FOLDERS=(maps/imported maps/imported_dm maps/dev worlds worlds_dm)
 hide_map_folders() {
     local dir="$1" f d h
     [ "${GS_IMPORT_MAPS:-}" = 1 ] && return 0

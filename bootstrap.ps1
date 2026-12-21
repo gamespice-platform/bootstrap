@@ -1601,7 +1601,7 @@ function Play-Game ($want) {
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds. Piping to Out-Null makes
     # PowerShell wait for the GUI-subsystem executable to exit.
-    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev: 1.2 GB, ~190 maps)
+    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev, worlds, worlds_dm: GBs, ~190 maps)
     # are hidden from the import and the run, as -Export does: the game fetches a map from the
     # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
     # put back when the game exits. -ImportMaps (or $env:GS_IMPORT_MAPS = '1') leaves them in.
@@ -1898,12 +1898,12 @@ function Get-ExportPlayArgs ($extra, $proj = 'game-fatal-contact') {
 # Export one game as a release build into <game>\build\windows. Returns $true or $false.
 # The delivered map folders stay out of the export's import. exclude_filter only keeps them
 # out of the pck: Godot still scans and imports every texture, lightmap and model under
-# res://maps/imported and res://maps/imported_dm (1.2 GB, ~190 maps), which made a first
+# res://maps/imported, res://maps/imported_dm, res://worlds and res://worlds_dm (~190 maps), which made a first
 # import last 15+ minutes for a build that never ships them. So for the import and the export
 # the folders (a link or a copy) are renamed to a dot-name Godot does not scan, and renamed
 # back afterwards, whether the export worked or not. $env:GS_IMPORT_MAPS = '1' leaves them
 # visible; a game run from source never goes through here.
-$script:mapFolders = @('maps/imported', 'maps/imported_dm', 'maps/dev')
+$script:mapFolders = @('maps/imported', 'maps/imported_dm', 'maps/dev', 'worlds', 'worlds_dm')
 function Get-MapHiddenPath ($dir, $f) {
     $d = Join-Path $dir $f
     Join-Path (Split-Path $d -Parent) ('.' + (Split-Path $d -Leaf) + '.gs-export-hidden')
