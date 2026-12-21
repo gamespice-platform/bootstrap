@@ -1063,6 +1063,50 @@ function Get-AddonLocks ($proj, $src) {
     return $true
 }
 
+# bootstrap.sh's retire_dot_addons and forget_godot_paths have the reasoning: addons/dot_X goes
+# when the game asks for gs_X and not dot_X, unless git tracks it or it holds uncommitted work.
+function Remove-DotAddons ($proj, $dir) {
+    $addonDir = Join-Path $dir 'addons'
+    $lines = @(Get-Content -LiteralPath (Join-Path $dir '.gitignore'))
+    $gone = @()
+    foreach ($item in @(Get-ChildItem -LiteralPath $addonDir -Force | Where-Object { $_.Name -like 'dot_*' })) {
+        $name = $item.Name
+        $gs = 'gs_' + $name.Substring(4)
+        if (-not ($lines -match "^/addons/$gs/?\s*$")) { continue }
+        if ($lines -match "^/?addons/$name/?\s*$") { continue }
+        if (Test-Path -LiteralPath (Join-Path $dir '.git')) {
+            $tracked = git -C $dir ls-files -- "addons/$name" 2>$null
+            if ($LASTEXITCODE -ne 0 -or $tracked) { Warn $proj "kept addons/${name}: tracked by git (or git could not say)"; continue }
+        }
+        if (-not $item.LinkType -and $item.PSIsContainer -and (Test-Path -LiteralPath (Join-Path $item.FullName '.git'))) {
+            $dirty = git -C $item.FullName status --porcelain 2>$null
+            if ($LASTEXITCODE -ne 0 -or $dirty) { Warn $proj "kept addons/${name}: it has uncommitted work"; continue }
+        }
+        if (-not (Remove-Tree $item.FullName $proj)) { continue }
+        Say $proj "removed stale addons/$name (the game asks for $gs)" 'Gray'
+        $gone += $name
+    }
+    if ($gone.Count -gt 0) { Clear-GodotPaths $dir $gone }
+}
+
+function Clear-GodotPaths ($dir, $names) {
+    $cache = Join-Path $dir '.godot'
+    if (-not (Test-Path -LiteralPath $cache)) { return }
+    $uids = Join-Path $cache 'uid_cache.bin'
+    if (Test-Path -LiteralPath $uids) { Remove-Item -LiteralPath $uids -Force }
+    $classes = Join-Path $cache 'global_script_class_cache.cfg'
+    $list = Join-Path $cache 'extension_list.cfg'
+    $dead = 'res://addons/(' + ($names -join '|') + ')/'
+    if ((Test-Path -LiteralPath $classes) -and (Select-String -LiteralPath $classes -Pattern $dead -Quiet)) {
+        Remove-Item -LiteralPath $classes -Force
+    }
+    if ((Test-Path -LiteralPath $list) -and (Select-String -LiteralPath $list -Pattern $dead -Quiet)) {
+        $keep = @(Get-Content -LiteralPath $list | Where-Object { $_ -notmatch $dead })
+        # Not Set-Content -Encoding utf8: Windows PowerShell 5.1 would put a BOM on the first path.
+        [System.IO.File]::WriteAllLines((Resolve-Path -LiteralPath $list).ProviderPath, [string[]]$keep)
+    }
+}
+
 function Link-Addons ($proj) {
     # NOTHING here returns silently. The version this replaces began with
     # `if ($addons.Count -eq 0) { return }` before it had even looked at the
@@ -1086,6 +1130,7 @@ function Link-Addons ($proj) {
 
     $addonDir = Join-Path $dir 'addons'
     New-Item -ItemType Directory -Force -Path $addonDir | Out-Null
+    Remove-DotAddons $proj $dir
 
     $made = 0
     foreach ($addon in $addons) {
@@ -2071,6 +2116,13 @@ function Export-Game ($want) {
     }
 }
 
+# A pre-rename dot_* library or folder (dot_sim.dll, dot_net_native\) is never part of a new build.
+function Remove-StaleBuildFiles ($proj, $outDir) {
+    foreach ($stale in @(Get-ChildItem -LiteralPath $outDir -Force | Where-Object { $_.Name -like 'dot_*' })) {
+        if (Remove-Tree $stale.FullName $proj) { Say $proj "removed stale build file $($stale.Name)" 'Gray' }
+    }
+}
+
 # build_id.json and natives_id.json: what an exported build reports about itself. The .natives-<platform> stamp is a
 # dot-file and never reaches an export's pack, so a Windows build said gs-sim version=unknown. Both are written into the
 # project before the export (the preset's include_filter has *.json, so they are packed) and beside the executable.
@@ -2144,6 +2196,7 @@ function Export-GameRun ($want, $proj, $dir) {
     Write-Host "importing $proj" -ForegroundColor Cyan
     & $bin --headless --path $dir --import 2>&1 | Out-Null
     # The last build's files go first: a stale library beside a new executable would pass the check below.
+    Remove-StaleBuildFiles $proj $outDir
     Remove-Item -Force $exe, ([IO.Path]::ChangeExtension($exe, '.pck')) -ErrorAction SilentlyContinue
     Get-ChildItem $outDir -File -Filter '*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Write-Host "exporting $proj ($script:exportPreset, release) to $outDir; a first export takes several minutes" -ForegroundColor Cyan

@@ -967,6 +967,53 @@ fetch_addon_locks() {   # <proj> <source repo>
     return $rc
 }
 
+# The dot-* -> gs-* rename left earlier runs' addons/dot_* (copies, or links) beside the gs_*
+# ones: Godot scans and exports both (duplicate uids, dot_sim's library beside the exe). One is
+# removed only when the game asks for gs_X and not dot_X; a link is unlinked, never followed.
+# Kept: anything the game repo tracks, and a clone of its own with uncommitted work.
+retire_dot_addons() {
+    local proj="$1" dir="$2" d name gs out gone=()
+    for d in "$dir"/addons/dot_*; do
+        [ -e "$d" ] || [ -L "$d" ] || continue
+        name="${d##*/}"; gs="gs_${name#dot_}"
+        grep -qE "^/addons/$gs/?[[:space:]]*$" "$dir/.gitignore" || continue
+        ! grep -qE "^/?addons/$name/?[[:space:]]*$" "$dir/.gitignore" || continue
+        if [ -e "$dir/.git" ]; then
+            if ! out="$(git -C "$dir" ls-files -- "addons/$name" 2>/dev/null)" || [ -n "$out" ]; then
+                warn "$proj" "kept addons/$name: tracked by git (or git could not say)"; continue
+            fi
+        fi
+        if [ ! -L "$d" ] && [ -e "$d/.git" ]; then
+            if ! out="$(git -C "$d" status --porcelain 2>/dev/null)" || [ -n "$out" ]; then
+                warn "$proj" "kept addons/$name: it has uncommitted work"; continue
+            fi
+        fi
+        if [ -L "$d" ]; then rm -f -- "$d"; else rm -rf -- "$d"; fi
+        if [ -e "$d" ] || [ -L "$d" ]; then err "$proj" "cannot remove addons/$name"; continue; fi
+        say "$proj" "removed stale addons/$name (the game asks for $gs)"
+        gone+=("$name")
+    done
+    [ "${#gone[@]}" -eq 0 ] || forget_godot_paths "$dir" "${gone[@]}"
+}
+
+# Drops what .godot remembers about removed addons: the uid cache (their uids are the gs_*
+# ones), their libraries in extension_list.cfg, and a class cache that names them. The next
+# import writes all three again.
+forget_godot_paths() {
+    local cache="$1/.godot" name classes list
+    shift
+    [ -d "$cache" ] || return 0
+    rm -f -- "$cache/uid_cache.bin"
+    classes="$cache/global_script_class_cache.cfg"; list="$cache/extension_list.cfg"
+    for name in "$@"; do
+        if grep -qsF "res://addons/$name/" "$classes"; then rm -f -- "$classes"; fi
+        if grep -qsF "res://addons/$name/" "$list"; then
+            grep -vF "res://addons/$name/" "$list" > "$list.tmp" || true
+            mv -f -- "$list.tmp" "$list"
+        fi
+    done
+}
+
 link_addons() {
     local proj="$1"; local dir="$PROJECTS_DIR/$proj"
     [ -d "$dir" ] || { warn "$proj" "not cloned, so nothing to link"; return 0; }
@@ -988,6 +1035,7 @@ link_addons() {
     fi
 
     mkdir -p "$dir/addons"
+    retire_dot_addons "$proj" "$dir"
     local made=0 addon src
     while read -r addon; do
         [ -n "$addon" ] || continue
@@ -1852,6 +1900,15 @@ restore_map_folders() {
     done
 }
 
+# A pre-rename dot_* library or folder (dot_sim, dot_net_native/) is never part of a new build.
+drop_stale_build_files() {
+    local proj="$1" out="$2" stale
+    for stale in "${out:?}"/dot_*; do
+        [ -e "$stale" ] || [ -L "$stale" ] || continue
+        rm -rf -- "$stale" && say "$proj" "removed stale build file ${stale##*/}"
+    done
+}
+
 # Export one game as a release build into <game>/build/linux.
 export_game() {
     local want="$1" proj dir rc
@@ -1915,6 +1972,7 @@ export_game_run() {
     ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" --import >/dev/null 2>&1 \
         || echo "${YLW}the import pass failed; exporting anyway${OFF}" >&2
     # The last build's files go first: a stale library beside a new executable would pass the check below.
+    drop_stale_build_files "$proj" "$out"
     rm -f -- "${exe:?}" "${out:?}/${proj:?}.pck" "${out:?}"/*.so
     echo "${CYN}exporting $proj ($EXPORT_PRESET, release) to $out; a first export takes several minutes${OFF}"
     ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" --export-release "$EXPORT_PRESET" "$exe" > "$log" 2>&1 || true
