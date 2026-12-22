@@ -176,9 +176,16 @@ def cmd_pins(a):
 
 
 def latest_tag(root, repo):
-    r = git(root, repo, "tag", "--list", "v*")
+    """The version of the v* tag made last (the higher number on a tie): an old, higher series must not hide it."""
+    r = git(root, repo, "tag", "--list", "v*", "--sort=-v:refname", "--sort=-creatordate")
     tags = [t[1:] for t in r.stdout.split() if re.fullmatch(r"v\d+\.\d+\.\d+(\+r\d+)?", t)] if r.returncode == 0 else []
-    return max(tags, key=vkey) if tags else None
+    return tags[0] if tags else None
+
+
+def serves(tag, served_v):
+    """True when the CDN version is the tag's; a +rN republish of an untagged revision is still that version."""
+    a, b = vkey(tag), vkey(served_v)
+    return a == b if "+r" in tag else a[:-1] == b[:-1]
 
 
 def latest_release_run(repo, gh=None):
@@ -198,8 +205,8 @@ def judge_release(repo, run, tag, served_v):
     out = []
     if run and run[2] == "completed" and run[1] not in ("success", "skipped"):
         out.append(f"RED {repo}: latest Release run ({run[0]}) is {run[1] or 'unknown'}")
-    if tag and served_v and vkey(tag) > vkey(served_v):
-        out.append(f"RED {repo}: tag v{tag} is newer than the published pack {served_v}")
+    if tag and served_v and not serves(tag, served_v):
+        out.append(f"RED {repo}: newest tag v{tag} is not the published pack {served_v}")
     return out
 
 

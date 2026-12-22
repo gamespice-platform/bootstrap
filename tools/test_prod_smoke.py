@@ -1,5 +1,5 @@
 """Run: python3 -m unittest discover -s tools -p 'test_prod_smoke.py'"""
-import os, sys, unittest
+import os, subprocess, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(__file__))
 import prod_smoke as ps
 
@@ -11,7 +11,25 @@ class Release(unittest.TestCase):
     def test_tag_ahead_of_pack(self):
         out = ps.judge_release("g", ("v1.0.2", "success", "completed"), "1.0.2", "1.0.1")
         self.assertEqual(len(out), 1)
-        self.assertIn("newer than the published pack", out[0])
+        self.assertIn("is not the published pack", out[0])
+
+    def test_old_higher_series_does_not_hide_the_newest_tag(self):
+        self.assertEqual(len(ps.judge_release("g", None, "0.1.89", "1.0.40")), 1)
+        self.assertEqual(ps.judge_release("g", None, "0.1.89", "0.1.89+r2"), [])
+        self.assertEqual(len(ps.judge_release("g", None, "0.1.89+r2", "0.1.89")), 1)
+
+    def test_latest_tag_is_the_newest_by_date(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo = os.path.join(root, "g")
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+            run = lambda when, *a: subprocess.run(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", *a], check=True, capture_output=True,
+                                                  env=dict(env, GIT_COMMITTER_DATE=when))
+            os.mkdir(repo)
+            run("2026-01-01T00:00:00Z", "init", "-q")
+            run("2026-01-01T00:00:00Z", "commit", "-q", "--allow-empty", "-m", "a")
+            run("2026-01-01T00:00:00Z", "tag", "-a", "v1.0.40", "-m", "old")
+            run("2026-02-01T00:00:00Z", "tag", "-a", "v0.1.89", "-m", "new")
+            self.assertEqual(ps.latest_tag(root, "g"), "0.1.89")
 
     def test_pending_and_green_are_quiet(self):
         self.assertEqual(ps.judge_release("g", ("v1.0.2", None, "in_progress"), "1.0.2", "1.0.2"), [])
