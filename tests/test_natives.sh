@@ -87,7 +87,7 @@ main_natives_installed game-x; ok_ "main_natives_installed sees it" $?
 publish $B two; fetch_natives game-x; [ "$(got)" = two ] && [[ "$(st)" == "main-${B:0:12}."* ]]; ok_ "a new main commit refreshes it" $?
 publish $B three; fetch_natives game-x; [ "$(got)" = three ]; ok_ "a new checksum refreshes it" $?
 GS_NATIVES=pinned fetch_natives game-x; [ "$(got)" = pinned ] && [ "$(st)" = "v9.9.9 $plat" ] && ! main_natives_installed game-x; ok_ "GS_NATIVES=pinned takes the pin" $?
-fetch_natives game-x; BOOTSTRAP_MAIN_NATIVES=0 fetch_natives game-x; [ "$(got)" = pinned ]; ok_ "without the opt-in (export, server deploy) the pin is used" $?
+fetch_natives game-x; BOOTSTRAP_MAIN_NATIVES=0 fetch_natives game-x; [ "$(got)" = pinned ]; ok_ "without the opt-in (server deploy) the pin is used" $?
 git -C "$SIM" symbolic-ref HEAD refs/heads/topic; fetch_natives game-x; [ "$(got)" = pinned ]; ok_ "a checkout off main stays pinned" $?
 git -C "$SIM" symbolic-ref HEAD refs/heads/main
 git -C "$G" update-ref -d refs/natives/main; rm "$SB/.natives-$plat"; rm -rf "$SB/$plat"; WARNED=; ERRED=; fetch_natives game-x
@@ -96,7 +96,16 @@ publish $A one; echo corrupt > "$RAW/gs_sim-0.0.0-main.g${A:0:12}-$plat.zip"; ER
 [ -n "$ERRED" ] && [ "$(got)" = pinned ]; ok_ "a corrupt main download is not installed" $?
 rm "$SB/.natives-$plat"; echo mine > "$SB/$plat/libgs_sim.so"; publish $B two; fetch_natives game-x; [ "$(got)" = mine ]; ok_ "a local build is kept on main too" $?
 [ "$(grep -c 'BOOTSTRAP_MAIN_NATIVES=1' "$H/bootstrap.sh")" = 1 ] && grep -q '^\$script:mainNatives = \$true' "$H/bootstrap.ps1"; ok_ "both bootstraps opt in to main natives" $?
-awk '/^function Export-GameRun/,/^}/' "$H/bootstrap.ps1" | grep -q 'mainNatives = \$false'; ok_ "Export-GameRun puts the pinned library back" $?
+# A local export keeps main's library, and swaps the pin in only for GS_NATIVES=pinned: the block is run from the script.
+block="$(sed -n '/^export_game_run() {/,/^}/p' "$H/bootstrap.sh" | sed -n '/^    if main_natives_installed/,/^    fi$/p')"
+eval "export_natives_step() { local proj=\"\$1\"; $block
+}"; RED=
+rm -rf "$SB"; publish $A one; fetch_natives game-x
+export_natives_step game-x; [ "$(got)" = one ] && main_natives_installed game-x; ok_ "an export keeps main's library" $?
+GS_NATIVES=pinned export_natives_step game-x; [ "$(got)" = pinned ] && ! main_natives_installed game-x; ok_ "an export with GS_NATIVES=pinned takes the pin" $?
+fetch_natives game-x; ! (GS_NATIVES=pinned GS_NATIVES_BASE="file://$T/none" export_natives_step game-x) 2>/dev/null; ok_ "a pinned export refuses when the pin cannot be fetched" $?
+run="$(awk '/^function Export-GameRun/,/^}/' "$H/bootstrap.ps1")"
+grep -q "if (\$env:GS_NATIVES -eq 'pinned') {" <<< "$run" && ! grep -q 'mainNatives = \$false' "$H/bootstrap.ps1"; ok_ "Export-GameRun keeps main's library unless pinned" $?
 grep -q 'refs/natives/main' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 reads refs/natives/main" $?
 grep -q 'natives-\$plat' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 keeps a stamp per platform" $?
 grep -q 'function Fetch-Natives' "$H/bootstrap.ps1"; ok_ "bootstrap.ps1 has Fetch-Natives" $?

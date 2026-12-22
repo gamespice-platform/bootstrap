@@ -2106,14 +2106,9 @@ function Export-Game ($want) {
     if (-not $proj) { Write-Host "no such game: $want" -ForegroundColor Red; List-Games; return $false }
     $dir = Join-Path $projectsDir $proj
     if (-not (Test-Path $dir)) { Write-Host "$proj is not cloned yet. Run .\bootstrap.ps1 first." -ForegroundColor Red; return $false }
-    $hadMain = Test-MainNativesInstalled $proj
     # try/finally puts the folders back on every way out, Ctrl-C included.
     try { Hide-MapFolders $dir; return (Export-GameRun $want $proj $dir) }
-    finally {
-        Restore-MapFolders $dir
-        # The export put the pinned library in; playing from the project goes back to main's.
-        if ($hadMain) { Fetch-Natives $proj | Out-Host }
-    }
+    finally { Restore-MapFolders $dir }
 }
 
 # A pre-rename dot_* library or folder (dot_sim.dll, dot_net_native\) is never part of a new build.
@@ -2161,14 +2156,16 @@ function Export-GameRun ($want, $proj, $dir) {
     if (-not $template) { return $false }
     if (-not (Set-ExportPreset $dir $script:exportPreset $template)) { return $false }
 
-    # An export ships the pinned release's library, never main's.
+    # A local export packs main's scripts, so it keeps main's library too: the pinned one lacks the classes they ask for
+    # and every newer slice would run in GDScript. $env:GS_NATIVES = 'pinned' exports the release's (CI builds with gs-ci).
     if (Test-MainNativesInstalled $proj) {
-        $script:mainNatives = $false
-        try { Fetch-Natives $proj | Out-Host } finally { $script:mainNatives = $true }
-        if (Test-MainNativesInstalled $proj) {
-            Err 'export' "$proj`: main's native library is still installed and the pinned release's could not be fetched (network, a running game, or `$env:GS_NATIVES = 'none'). Not exporting."
-            return $false
-        }
+        if ($env:GS_NATIVES -eq 'pinned') {
+            Fetch-Natives $proj | Out-Host
+            if (Test-MainNativesInstalled $proj) {
+                Err 'export' "$proj`: main's native library is still installed and the pinned release's could not be fetched (network, or a running game). Not exporting."
+                return $false
+            }
+        } else { Say $proj "natives: exporting main's gs-sim library (`$env:GS_NATIVES = 'pinned' exports the release's)" 'DarkGray' }
     }
 
     # A native library is exported only when it is in the project; without it the game

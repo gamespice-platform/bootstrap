@@ -1095,7 +1095,7 @@ link_addons() {
 # build as one commit at refs/natives/main (not a release, not a tag). It is fetched
 # again when that build's commit or checksum changes (stamp "main-<commit>.<sha> <platform>").
 # If it cannot be fetched: a warning, and the pinned release. GS_NATIVES=pinned keeps to
-# the pin; exports put the pinned library back first.
+# the pin, for a play and for a local export alike.
 #
 # An optional third field names the library directory inside the addon when it is not
 # bin/ -- GameSpice Net's runtime-loaded snapshot core keeps its flat, Godot-named files in
@@ -1915,14 +1915,10 @@ export_game() {
     proj="$(resolve_game "$want")" || { echo "${RED}no such game: $want${OFF}" >&2; list_games >&2; return 2; }
     dir="$PROJECTS_DIR/$proj"
     [ -d "$dir" ] || { echo "${RED}$proj is not cloned yet. Run ./bootstrap.sh first.${OFF}" >&2; return 2; }
-    local had_main=0
-    main_natives_installed "$proj" && had_main=1
     # A subshell, so its trap puts the folders back on every way out, Ctrl-C included.
     ( trap 'restore_map_folders "$dir"' EXIT; trap 'exit 130' INT TERM; hide_map_folders "$dir"; export_game_run "$want" )
     rc=$?
     restore_map_folders "$dir"
-    # The export put the pinned library in; playing from the project goes back to main's.
-    [ "$had_main" = 0 ] || fetch_natives "$proj"
     return $rc
 }
 
@@ -1936,13 +1932,16 @@ export_game_run() {
     template="$(get_export_templates "$tag")" || return 1
     set_export_preset "$dir" "$EXPORT_PRESET" "$template" || return 1
 
-    # An export ships the pinned release's library, never main's.
+    # A local export packs main's scripts, so it keeps main's library too: the pinned one lacks the classes they ask for
+    # and every newer slice would run in GDScript. GS_NATIVES=pinned exports the release's (CI builds with gs-ci).
     if main_natives_installed "$proj"; then
-        BOOTSTRAP_MAIN_NATIVES=0 fetch_natives "$proj"
-        if main_natives_installed "$proj"; then
-            echo "${RED}$proj: main's native library is still installed and the pinned release's could not be fetched (network, or GS_NATIVES=none). Not exporting.${OFF}" >&2
-            return 1
-        fi
+        if [ "${GS_NATIVES:-}" = pinned ]; then
+            fetch_natives "$proj"
+            if main_natives_installed "$proj"; then
+                echo "${RED}$proj: main's native library is still installed and the pinned release's could not be fetched (network). Not exporting.${OFF}" >&2
+                return 1
+            fi
+        else say "$proj" "natives: exporting main's gs-sim library (GS_NATIVES=pinned exports the release's)"; fi
     fi
 
     # A native library is exported only when it is in the project; without it the game

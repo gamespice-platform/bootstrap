@@ -11,7 +11,7 @@ foreach ($e in $errors) { Write-Host "  $($e.Extent.StartLineNumber): $($e.Messa
 foreach ($p in 'Export', 'PlayExport', 'PlayArgs') {
     Check "param -$p exists" ([bool]($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $p }))
 }
-$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
+$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Update-ExportFilters', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
 $funcs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)
 foreach ($w in $wanted) {
     $f = $funcs | Where-Object { $_.Name -eq $w } | Select-Object -First 1
@@ -179,7 +179,7 @@ foreach ($d in $sg, $so) {
     $b = Get-Content (Join-Path $d 'build_id.json') -Raw | ConvertFrom-Json
     Check "stamp: build_id.json in $d has gs_sim and a commit" ($b.gs_sim -eq 'v0.2.53' -and $b.commit)
 }
-Remove-Item (Join-Path $sb '.natives-windows-x86_64'); Remove-Item (Join-Path $sg 'natives_id.json')
+Remove-Item (Join-Path $sb '.natives-windows-x86_64') -Force; Remove-Item (Join-Path $sg 'natives_id.json')
 $script:warned = @(); Write-BuildStamp $sg $so
 Check 'stamp: no stamp file warns, writes no natives_id.json' ($script:warned.Count -eq 1 -and -not (Test-Path (Join-Path $sg 'natives_id.json')))
 
