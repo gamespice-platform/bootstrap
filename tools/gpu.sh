@@ -2381,6 +2381,7 @@ if [ "$mode" = probe ]; then
 	command -v ffmpeg >/dev/null || { echo "BUSY no ffmpeg installed (sudo apt install ffmpeg)"; exit 75; }
 	disk_gb=$(df -BG --output=avail "$HOME/gpu" 2>/dev/null | tail -1 | tr -dc 0-9)
 	[ -z "$disk_gb" ] || [ "$disk_gb" -ge "${GPU_MIN_DISK_GB:-20}" ] || { echo "BUSY only ${disk_gb}G disk free (gpu.sh clean --apply)"; exit 75; }
+	[ -e "shot/$project.stamp" ] && touch "shot/$project.stamp"
 	echo OK; exit 0
 fi
 mkdir -p shot shot-shim
@@ -2493,6 +2494,19 @@ pull_report() {
 	echo "gpu.sh: could not copy $what back from $BOX (rsync rc $prc)" >&2
 }
 
+# A probe's refusal. A busy box is normal (GPU_OFFER_VERBOSE shows it); anything else (disk full, no ffmpeg, a person at
+# it) keeps refusing until somebody acts, so it is said even without verbose, once per GPU_REFUSED_NOTE_S (600) per box.
+# 2026-12-22: the laptop sat idle under 20 GB free for hours while captures queued, and no log said why.
+shot_refused() {
+	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX"
+	case $reply in
+		"BUSY a GPU job"*|"BUSY both shot slots"*|"BUSY "*" is already being shot here") [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
+		*) if [[ ${GPU_OFFER_VERBOSE:-0} != 1 && -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${GPU_REFUSED_NOTE_S:-600} )); then return 0; fi
+		   printf '%s\n' "$reply" 2>/dev/null >"$f" || true ;;
+	esac
+	echo "gpu.sh: $BOX refuses the frame: $reply" >&2
+}
+
 shot_on() {
 	local down=$1 limit=$2; shift 2
 	local reply rc= line d
@@ -2500,7 +2514,7 @@ shot_on() {
 	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
-	[[ $reply == OK ]] || { [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] && echo "gpu.sh: $BOX: $reply" >&2; exit 75; }
+	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
 	local rs=(-e "$RSH") lk lt kv lx=() relink=
 	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
 	if [[ ${GPU_SHOT_STAGE_LINKS:-1} != 0 ]]; then
@@ -2930,6 +2944,7 @@ case "${1:-}" in
 		"${SSHQ[@]}" 'nvidia-smi --query-gpu=name,driver_version,utilization.gpu,memory.used,memory.total --format=csv,noheader;
 			uptime;
 			if flock -n ~/gpu/.lock true 2>/dev/null; then echo "lock: free"; else echo "lock: HELD"; fi;
+			echo "disk: $(df -BG --output=avail ~/gpu | tail -1 | tr -dc 0-9)G free (a shot or suite needs 20G)";
 			for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
 				echo "$(basename "${w%.who}"): $(cat "$w")"; done;
 			vulkaninfo --summary 2>/dev/null | grep -E "^GPU[0-9]|deviceName" | paste - - | sed "s/ \+/ /g"' || echo "(unreachable)"

@@ -59,4 +59,17 @@ ck "stale staged godot/py copies removed" '[ ! -d "$g/godot/stale" ] && [ ! -d "
 ck "staged copy with a process cwd kept" '[ -d "$g/godot/live" ]'
 ck "fresh staged py copy kept" '[ -d "$g/py/root/home/u/wt/fresh" ]'
 ck "keeps logged" 'grep -q "keep ws/proc" "$g/janitor.log"'
+# Disk pressure: shot copies not run lately go, least recently run first, although none is SHOT_DAYS old (their mtime is
+# the checkout's); a recently run, locked or referenced one stays.
+mkdir -p "$g/shot"/{p-idle,p-recent,p-locked,p-proc} "$g/rel"/{idle-work,new-work}
+for w in p-idle p-recent p-locked p-proc; do echo x > "$g/shot/$w/f"; old "$g/shot/$w" "3 days ago"; touch -d "5 hours ago" "$g/shot/$w.stamp"; done
+touch -d "20 minutes ago" "$g/shot/p-recent.stamp"
+for w in idle-work new-work; do echo x > "$g/rel/$w/f"; done; old "$g/rel/idle-work" "2 days ago"
+( exec 7>>"$g/shot/p-locked.lock"; flock -n 7; exec sleep 30 ) &
+( cd "$g/shot/p-proc" && exec sleep 30 ) & sleep 1
+echo 90 > "$tmp/used"
+env GPU_DIR=$g FAKE_USED=$tmp/used HOME=$tmp "$here/tools/janitor.sh"
+ck "under pressure an idle shot copy goes" '[ ! -d "$g/shot/p-idle" ] && [ ! -e "$g/shot/p-idle.stamp" ]'
+ck "recently run, locked and referenced shot copies stay" '[ -d "$g/shot/p-recent" ] && [ -d "$g/shot/p-locked" ] && [ -d "$g/shot/p-proc" ]'
+ck "under pressure an idle export cache goes, a new one stays" '[ ! -d "$g/rel/idle-work" ] && [ -d "$g/rel/new-work" ]'
 exit $((fail>0))

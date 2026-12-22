@@ -37,4 +37,8 @@ r=$(rep 23 "the frames" "$tmp/pull" $'a/one.png\nmissing.png\ntwo.png')
 ck "rc 23 with a file missing: names it ($r)" '[[ $r == *"could not copy 1 of 3"*missing.png* ]]'
 r=$(rep 12 "the frames" "$tmp/pull" "a/one.png")
 ck "other rc: a real failure ($r)" '[[ $r == *"could not copy the frames back from box (rsync rc 12)"* ]]'
+# A shot refusal nobody can wait out (disk full) is said without GPU_OFFER_VERBOSE, once; a busy box is not.
+ref=$(sed -n '/^shot_refused() {$/,/^}$/p' "$src")
+r=$(BOX=box SHOT_WAIT_DIR=$tmp bash -c "$ref"$'\n''shot_refused "BUSY only 8G disk free"; shot_refused "BUSY only 8G disk free"; shot_refused "BUSY both shot slots"' 2>&1)
+ck "disk refusal said once, busy slots quiet ($r)" '[ "$r" = "gpu.sh: box refuses the frame: BUSY only 8G disk free" ]'
 exit $((fail>0))

@@ -11,6 +11,8 @@
 # Newest per name: ws/<name>, ws/<name>~2 ... ~N are copies of one worktree, so only the newest of them is kept (the older ones
 # only seed .godot imports, and cost ~3.5 GB each); the ws/<name>~src upload cache is exempt. Older copies still obey every
 # rule above. (Since 2026-11-27 gpu.sh also does this when a job ends.)
+# Under HARD pressure shot/<project> copies not run for SHOT_PRESSURE_MIN (120) minutes and rel/* caches idle
+# REL_PRESSURE_DAYS (1) go too.
 # Pruning goes oldest-idle-first and stops as soon as the disk is below the level for that pass ("% used" is the larger of
 # space and inode use, so a small-file flood on a big disk triggers pruning too). Everything removed or
 # kept-while-needed is written to janitor.log.
@@ -122,6 +124,28 @@ prune_old() { # prune_old <min idle days> <dirs...>: rel/*-work, rel/*-<hash> ex
 		rm -rf "$d" && say "rm $d ($sz, idle ${age} days)"
 	done
 }
+shot_used() { # shot_used <shot dir>: epoch of its last run. gpu.sh touches shot/<p>.stamp at every probe and run; the directory's
+	# own mtime is the checkout's (rsync keeps it), so it only counts for a copy that never ran.
+	stat -c %Y "$1.stamp" 2>/dev/null || stat -c %Y "$1"
+}
+prune_shot() { # prune_shot <min idle minutes> <stop once disk % used is below this>: shot/<project> copies, least recently run
+	# first (2026-12-22: 396 GB of one-off worktree copies, none 14 days old, left the laptop under the 20 GB a shot needs, so
+	# it refused every frame while staging02 queued them). Never one whose lock is held, referenced or being written.
+	local t d f sz age
+	while IFS=$'\t' read -r t d; do
+		[ -n "$d" ] || continue
+		[ "$(used)" -lt "$2" ] && return
+		age=$(( ($(date +%s) - t) / 60 ))
+		[ "$age" -ge "$1" ] || continue
+		touched "$d" "$ACTIVE_MIN" && continue
+		referenced "$PWD/$d" && { say "keep $d (a running process references it)"; continue; }
+		exec {f}>>"$d.lock" || continue
+		flock -n "$f" || { exec {f}>&-; say "keep $d (job holds its lock)"; continue; }
+		sz=$(size "$d")
+		rm -rf "$d" "$d.stamp" "$d.files" && say "rm $d ($sz, last run ${age} min ago, $(used)% used after)"
+		exec {f}>&-
+	done < <(for d in shot/*/; do d=${d%/}; [ -d "$d" ] && printf '%s\t%s\n' "$(shot_used "$d")" "$d"; done | sort -n)
+}
 sib_in_use() { # sib_in_use <name> <version dir>
 	local l
 	for l in ws/*/"$1"; do [ -L "$l" ] && [ "$(readlink -f "$l")" = "$(readlink -f "$2")" ] && return 0; done
@@ -170,6 +194,9 @@ if [ "$(used)" -ge "$HARD" ]; then
 	prune_dups $((HARD - 10))
 	[ "$(used)" -ge $((HARD - 10)) ] && prune_ws "$ACTIVE_MIN" $((HARD - 10))
 	[ "$(used)" -ge $((HARD - 10)) ] && prune_staged "$ACTIVE_MIN" $((HARD - 10))
+	[ "$(used)" -ge $((HARD - 10)) ] && prune_shot "${SHOT_PRESSURE_MIN:-120}" $((HARD - 10))
+	# Export caches idle a day; prune_old takes days.
+	[ "$(used)" -ge $((HARD - 10)) ] && prune_old "${REL_PRESSURE_DAYS:-1}" rel/*-work rel/*-[0-9a-f]*/
 	[ "$(used)" -ge $((HARD - 10)) ] && prune_sib
 	[ "$(used)" -ge $((HARD - 10)) ] && [ -z "${FAKE_USED:-}" ] && rm -rf "$HOME/.cache/"* 2>/dev/null
 	say "HARD prune done at $(used)% used"
