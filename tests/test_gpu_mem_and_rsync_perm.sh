@@ -7,14 +7,14 @@ src=$(cd "$(dirname "$0")/.." && pwd)/tools/gpu.sh
 fail=0
 ck() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=$((fail+1)); fi; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/q"
+mkdir -p "$tmp/bin" "$tmp/q/h.local.bulk"
 printf '#!/bin/sh\necho ran >> "$LOG"\n' > "$tmp/bin/rsync"; chmod +x "$tmp/bin/rsync"
-for i in 1 2; do : > "$tmp/q/slot.$i.lock"; chmod 444 "$tmp/q/slot.$i.lock"; done   # not writable by us, as another user's would be
+for i in 1 2; do : > "$tmp/q/h.local.bulk/slot.$i.lock"; chmod 444 "$tmp/q/h.local.bulk/slot.$i.lock"; done   # not writable by us, as another user's would be
 fn=$(sed -n '/^rsync() {$/,/^}$/p' "$src")
 LOG=$tmp/log GPU_RSYNC_DIR=$tmp/q GPU_RSYNC_SLOTS=2 PATH=$tmp/bin:$PATH timeout 20 bash -c "$fn"$'\n'"rsync x" 2>"$tmp/err"; rc=$?
 ck "rsync runs with read-only slot locks (rc $rc)" '[ $rc = 0 ] && [ "$(cat "$tmp/log" 2>/dev/null)" = ran ]'
 rm -rf "$tmp/q2"; LOG=$tmp/log GPU_RSYNC_DIR=$tmp/q2 GPU_RSYNC_SLOTS=2 PATH=$tmp/bin:$PATH timeout 20 bash -c "$fn"$'\n'"rsync x" 2>/dev/null
-ck "fresh queue dir: slot locks are world-writable" '[ "$(stat -c %a "$tmp/q2/slot.1.lock")" = 666 ]'
+ck "fresh queue dir: slot locks are world-writable" '[ "$(stat -c %a "$tmp/q2/h.local.bulk/slot.1.lock")" = 666 ]'
 
 fn=$(sed -n '/^learned_need_gb() {/,/^}/p' "$src")
 stats=$tmp/stats.tsv

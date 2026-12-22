@@ -223,25 +223,41 @@ PROBE_T="${GPU_PROBE_TIMEOUT:-25}"
 SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 RSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
 
-# Upload cap (owner 2026-11-09, uplink ~600 Mbit/s): at most GPU_RSYNC_SLOTS rsyncs at once across ALL jobs
-# on this host (flock slots), each limited to GPU_RSYNC_BWLIMIT KiB/s. Defaults 2 x 18000 KiB/s = ~290 Mbit/s
-# total, so about half the link stays free. Tune with env vars; GPU_RSYNC_SLOTS=0 disables the slot queue.
+# Upload cap (owner 2026-11-09, uplink ~600 Mbit/s): rsyncs from this host are limited by flock slots per destination
+# host and class (2026-12-22: 2 slots shared by every host left 36 jobs behind two long full syncs). Bulk (pushes):
+# GPU_RSYNC_SLOTS (2) at GPU_RSYNC_BWLIMIT (7000) KiB/s each. Small (pulls of results): GPU_RSYNC_SMALL_SLOTS (2) at
+# GPU_RSYNC_SMALL_BWLIMIT (2000) KiB/s each, so a pull never waits behind a push. A large pull says GPU_RSYNC_CLASS=bulk.
+# Worst case with all three boxes full: 3 x (2 x 7000 + 2 x 2000) = 54000 KiB/s = ~440 Mbit/s; one box: ~150 Mbit/s.
+# GPU_RSYNC_SLOTS=0 disables the slot queue.
 # Waits that heavy's wall-clock cap must not count (2026-12-01): when heavy started this job it set HEAVY_WAIT_FILE, and each
 # wait on someone else's work (the rsync slot queue, a sync lock, a box's exclusive/shared lock) appends "B <epoch>" when it
 # starts and "E <epoch>" when it ends. heavy subtracts the sum from the job's elapsed time. No file, no-op.
 wait_note() { [[ -n ${HEAVY_WAIT_FILE:-} ]] && printf '%s %s\n' "$1" "$(date +%s)" >> "$HEAVY_WAIT_FILE" 2>/dev/null; return 0; }
 
 # Fair queue (2026-11-11): every caller drops a ticket file (name = EPOCHREALTIME in microseconds, content = pid)
-# in GPU_RSYNC_DIR and may only take a slot once fewer than `slots` live tickets are ahead of it (FIFO), so ~40
+# in GPU_RSYNC_DIR/h.<host>.<class>/ and may only take a slot once fewer than `slots` live tickets are ahead of it (FIFO), so ~40
 # polling jobs no longer race and a loser waits for tens of minutes. Tickets of dead pids are pruned by whoever
 # polls next. The wait is visible: a line on stderr when it starts and every GPU_RSYNC_NOTE_S (60) seconds,
-# plus `ls $GPU_RSYNC_DIR` (the tickets still queued) for `gpu.sh status`.
+# plus `ls $GPU_RSYNC_DIR/*` (the tickets still queued, per host and class).
 rsync() {
-	local slots=${GPU_RSYNC_SLOTS:-2} bw=${GPU_RSYNC_BWLIMIT:-18000} dir=${GPU_RSYNC_DIR:-/tmp/gpu-rsync-q}
+	local slots=${GPU_RSYNC_SLOTS:-2} bw=${GPU_RSYNC_BWLIMIT:-7000} dir=${GPU_RSYNC_DIR:-/tmp/gpu-rsync-q}
+	# The first [user@]host:path argument names the queue; it is a pull when that argument is not the last (destination).
+	local a n=0 host=local class=bulk re='^([A-Za-z0-9_.-]+@)?([A-Za-z0-9_.-]+):'
+	for a in "$@"; do
+		n=$((n + 1))
+		if [[ $a =~ $re ]]; then host=${BASH_REMATCH[2]}; (( n < $# )) && class=small; break; fi
+	done
+	class=${GPU_RSYNC_CLASS:-$class}
+	if [[ $class == small ]] && (( slots > 0 )); then
+		slots=${GPU_RSYNC_SMALL_SLOTS:-2} bw=${GPU_RSYNC_SMALL_BWLIMIT:-2000}
+	fi
 	local i fd rc t me f pos p noted=0 note=${GPU_RSYNC_NOTE_S:-60} t0=$SECONDS LC_COLLATE=C
 	if (( slots <= 0 )); then command rsync --bwlimit="$bw" "$@"; return; fi
 	local nextnote=$(( note < 5 ? note : 5 ))
 	wait_note B
+	mkdir -p "$dir" 2>/dev/null && chmod 1777 "$dir" 2>/dev/null
+	# "h." keeps these directories sorting after the bare tickets of jobs still running the one-queue code.
+	dir=$dir/h.$host.$class
 	mkdir -p "$dir" 2>/dev/null && chmod 1777 "$dir" 2>/dev/null
 	# Shared by every user on this host (gamedev, christian, core): the slot locks are created world-writable and
 	# opened read-only (flock needs no write access), so a lock another user created no longer fails `exec >` and
@@ -268,7 +284,7 @@ rsync() {
 				{ exec {fd}<"$dir/slot.$i.lock"; } 2>/dev/null || continue
 				if flock -n "$fd"; then
 					wait_note E
-					(( noted )) && echo "gpu.sh: rsync slot after $((SECONDS - t0)) s" >&2
+					(( noted )) && echo "gpu.sh: rsync slot for $host ($class) after $((SECONDS - t0)) s" >&2
 					command rsync --bwlimit="$bw" "$@"; rc=$?
 					exec {fd}>&-
 					[[ -n $me ]] && rm -f "$me"
@@ -278,7 +294,7 @@ rsync() {
 			done
 		fi
 		if (( SECONDS - t0 >= nextnote )); then
-			echo "gpu.sh: waiting for an rsync slot, $pos ticket(s) ahead ($((SECONDS - t0)) s)" >&2
+			echo "gpu.sh: waiting for an rsync slot for $host ($class), $pos ticket(s) ahead ($((SECONDS - t0)) s)" >&2
 			noted=1; nextnote=$((nextnote + note))
 		fi
 		sleep 0.5
@@ -3128,7 +3144,7 @@ case "${1:-}" in
 		# dest is a directory the path lands IN (rsync semantics), by default its own folder here.
 		dest="${4:-$(proj_src "$2")/$(dirname "$3")}"
 		mkdir -p "$dest"
-		rsync -az -e "$RSH" "$HOST:$REMOTE_ROOT/$2/$3" "$dest/"
+		GPU_RSYNC_CLASS=bulk rsync -az -e "$RSH" "$HOST:$REMOTE_ROOT/$2/$3" "$dest/"
 		;;
 	browser-shot)
 		url="${2:-}"; out="${3:-}"
