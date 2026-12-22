@@ -50,6 +50,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ "${GS_PACKS_FROM:-}" = none ] || [ "$FROM" = none ] && { echo "fetch_lock: GS_PACKS_FROM=none, nothing fetched"; exit 0; }
+# A checkout many sessions share holds an untracked .shared-checkout: fetching into it rewrites their files.
+if [ -e "$ROOT/.shared-checkout" ]; then
+    echo "fetch_lock: $ROOT is a shared checkout (.shared-checkout); fetch into your own git worktree instead" >&2; exit 4
+fi
 case "$JOBS" in ''|*[!0-9]*) echo "fetch_lock: --jobs / GS_FETCH_JOBS needs a number (0 = unlimited), got '$JOBS'" >&2; exit 2 ;; esac
 command -v python3 >/dev/null || { echo "fetch_lock: python3 is needed" >&2; exit 2; }
 exec python3 -I - "$LOCK" "$ROOT" "$FROM" "$SKIP" "$ONLY" "$PACKS" "$HERE" "$CFG" "$CDN" "$LIST" "$JOBS" "$KEEP" <<'PY'
