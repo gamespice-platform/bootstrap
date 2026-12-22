@@ -624,7 +624,7 @@ RUN_IMPORT='cd "$1" || exit 0
 g=$2 log=$3 re=$4 cc=.godot/global_script_class_cache.cfg
 ! grep -q "class\": &\"Dot" "$cc" 2>/dev/null || rm -f "$cc" .godot/uid_cache.bin
 imp() { timeout 900 "$g" --headless --path . --import >"$log" 2>&1 </dev/null; }
-miss() { find -L . \( -path ./.godot -o -path ./.git \) -prune -o -name "*.import" -print | while read -r f; do [ -e "${f%.import}" ] || continue; grep -q "^valid=false" "$f" && continue; grep "^dest_files=" "$f" | grep -o "res://[^\"]*" | while read -r p; do [ -e "${p#res://}" ] || { echo "${f%.import}"; break; }; done; done; }
+miss() { find -L . \( -type d -name ".?*" \) -prune -o -name "*.import" -print | while read -r f; do [ -e "${f%.import}" ] || continue; grep -q "^valid=false" "$f" && continue; grep "^dest_files=" "$f" | grep -o "res://[^\"]*" | while read -r p; do [ -e "${p#res://}" ] || { echo "${f%.import}"; break; }; done; done; }
 need=0
 if [ ! -f "$cc" ] || [ -n "$(find -L . -path ./.godot -prune -o \( -name "*.import" -o -name "*.glb" -o -name "*.gd" \) -newer "$cc" -print -quit)" ]; then need=1; fi
 m=$(miss)
@@ -1639,7 +1639,8 @@ systemctl --user set-property --runtime gpu-suites.slice MemoryMax="${cap}M" 2>/
 # in_slice <command...>: runs it in its own scope in that slice, capped at max_gb, without swap.
 in_slice() { systemd-run --user --scope --quiet --collect --slice=gpu-suites.slice -p MemoryMax="${max_gb}G" -p MemorySwapMax=0 -- "$@"; }
 # import_missing <project dir>: how many outputs the tree's *.import files name (dest_files) do not exist, for sources
-# that exist and imported valid; dirs with a .gdignore and .godot are skipped. Lists the first few on stderr.
+# that exist and imported valid; dirs with a .gdignore and hidden dirs (".stores", ".godot") are skipped, as Godot's
+# scanner never imports them. Lists the first few on stderr.
 import_missing() {
 	command -v python3 >/dev/null || { echo 0; return 0; }
 	python3 -I - "$1" <<'PY'
@@ -1651,7 +1652,7 @@ for d, dirs, files in os.walk(root, followlinks=True):
 	if ".gdignore" in files:
 		dirs[:] = []
 		continue
-	dirs[:] = [x for x in dirs if x not in (".godot", ".git")]
+	dirs[:] = [x for x in dirs if not x.startswith(".")]
 	for f in files:
 		if not f.endswith(".import") or not os.path.exists(os.path.join(d, f[:-7])):
 			continue

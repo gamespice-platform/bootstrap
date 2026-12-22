@@ -51,4 +51,12 @@ ck "REMOTE_SUITE checks before and after its import" '[ "$(grep -c "n=\$(import_
 ck "REMOTE_SUITE checks every import try for missing outputs" 'grep -q "miss=\$(import_missing .)" "$here/tools/gpu.sh"'
 ck "REMOTE_SUITE runs one import per project at a time" 'grep -q "suite/import.\$ikey.lock" "$here/tools/gpu.sh"'
 ck "SEED_WS gets GUARD_FN" 'grep -qF "\$GUARD_FN\"\$'"'"'\\n'"'"'\"\$SEED_WS\")" "$here/tools/gpu.sh"'
+# Godot never scans hidden dirs, so a linked store (.stores) there is not missing output (2026-12-22, zombie zone:
+# 834 "missing" on every box, every suite given back).
+eval "$(awk '/^import_missing\(\) \{$/ {p=1} p {print} p && /^\}$/ {exit}' "$here/tools/gpu.sh")"
+h=$tmp/hidden; mkdir -p "$h/.stores" "$h/art"
+for f in .stores/a.glb art/b.glb; do : >"$h/$f"; printf 'dest_files=["res://.godot/imported/%s.scn"]\n' "${f##*/}" >"$h/$f.import"; done
+ck "only the scanned dir's output is missing" '[ "$(import_missing "$h" 2>/dev/null)" = 1 ]'
+eval "$(grep '^miss() ' "$here/tools/gpu.sh")"
+ck "RUN_IMPORT's miss skips hidden dirs too" '[ "$(cd "$h" && miss)" = ./art/b.glb ]'
 exit $((fail > 0))
