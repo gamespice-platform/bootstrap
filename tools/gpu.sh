@@ -1342,7 +1342,8 @@ box_or_fallback() {
 			box_up "$fb" && { echo "gpu.sh: $b does not answer; using $fb" >&2; out+=("$fb"); break; }
 		done
 	done
-	local seen=" "; for b in "${out[@]}"; do [[ $seen == *" $b "* ]] || { seen+="$b "; printf '%s ' "$b"; }; done; echo
+	# no trailing space: `publish` and `blender` hand the whole line to set_box as one name
+	local seen=" " list=(); for b in "${out[@]}"; do [[ $seen == *" $b "* ]] || { seen+="$b "; list+=("$b"); }; done; echo "${list[*]}"
 }
 # The boxes a suite job is offered to, in order (after offer_eligible). GPU_BOX, when set, pins the
 # job to exactly those boxes (it wins over GPU_SUITE_BOXES and the tool/real-time lists).
