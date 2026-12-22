@@ -2,6 +2,7 @@
 # natives_pin.sh: an addon exactly as a project pins it, native library included.
 #
 #   natives_pin.sh <repo> <tag> <addon> [libdir]   prints the pinned addon directory
+#   natives_pin.sh gs-sim main gs_sim              the same for main's newest green build (refs/natives/main), no tag needed
 #   natives_pin.sh --project <dir>                 prints "<addon> <pinned dir>" per pin in <dir>/.gitignore
 #   natives_pin.sh --link <dir>                    relinks <dir>/addons/<addon> to its pin, exit 1 when it still loads another tag
 #
@@ -13,6 +14,11 @@
 # checksum-checked as bootstrap.sh checks it, and the stamp "<tag> linux-x86_64".
 # The directory is built once and never changed, so two worktrees pinning different tags
 # never share a library. Exit status is nonzero when the pin cannot be built.
+#
+# Tag "main" (hv's HV_NATIVES=main): gs-sim's CI publishes the natives of each green main commit at refs/natives/main
+# (COMMIT, SHA256SUMS.natives, one zip per platform; bootstrap.sh reads the same files). The directory is
+# <cache>/<repo>/main-<commit>.<checksum>/addons/<addon>, its files at that commit, and the stamp starts with that id.
+# The id itself is accepted as a tag once built, which holds one build over several runs while main moves on.
 #
 # GS_NATIVES_CACHE replaces /home/gamedev/.cache/gs-natives; GS_NATIVES_BASE and
 # PROJECTS_DIR mean what they mean in bootstrap.sh.
@@ -36,22 +42,50 @@ pins_of() {
          {r=""}' "$gi"
 }
 
+# Sets main_id, main_commit and main_base from the repository's refs/natives/main.
+main_build() {
+    local repo="$1" remote sha want
+    if [ -n "${GS_NATIVES_BASE:-}" ]; then remote="$GS_NATIVES_BASE/$repo"; main_base="$remote/raw"
+    else remote="https://github.com/gamespice-platform/${repo#gs-}"; main_base="https://raw.githubusercontent.com/gamespice-platform/${repo#gs-}"; fi
+    sha="$(git ls-remote "$remote" refs/natives/main | cut -f1)" || die "could not read refs/natives/main of $repo"
+    [ -n "$sha" ] || die "$repo publishes no natives of main (refs/natives/main)"
+    main_base="$main_base/$sha"
+    main_commit="$(curl -fsSL "$main_base/COMMIT")" || die "no COMMIT at $main_base"
+    [[ "$main_commit" =~ ^[0-9a-f]{40}$ ]] || die "$main_base/COMMIT is not a commit"
+    want="$(curl -fsSL "$main_base/SHA256SUMS.natives" | awk -v p="-$PLAT.zip" 'substr($2, length($2)-length(p)+1)==p {print $1; exit}')"
+    [ -n "$want" ] || die "$repo main has no $PLAT library"
+    main_id="main-${main_commit:0:12}.${want:0:8}"
+}
+
 pin() {
-    local repo="$1" tag="$2" addon="$3" libdir="${4:-bin}"
-    local dest="$CACHE/$repo/$tag/addons/$addon" src="$PROJECTS_DIR/$repo"
+    local repo="$1" tag="$2" addon="$3" libdir="${4:-bin}" ref="refs/tags/$2" src="$PROJECTS_DIR/$1"
+    local main_id="" main_commit="" main_base=""
+    if [ "$tag" = main ]; then
+        main_build "$repo"; tag="$main_id"; ref="$main_commit"
+        # The newest green build can be older than main while CI runs: say so, a suite for newer Rust would test the old one.
+        if git -c 'safe.directory=*' -C "$src" fetch -q origin main 2>/dev/null \
+            && ! git -c 'safe.directory=*' -C "$src" diff --quiet "$main_commit" FETCH_HEAD -- rust "addons/$addon" 2>/dev/null; then
+            echo "natives_pin: WARNING $repo main is ahead of its newest green natives (${main_commit:0:12}); CI is running or red" >&2
+        fi
+    fi
+    local dest="$CACHE/$repo/$tag/addons/$addon"
     if [ -f "$dest/$libdir/.natives-$PLAT" ]; then echo "$dest"; return 0; fi
     [ -d "$src/.git" ] || [ -f "$src/.git" ] || die "$src is not a checkout"
     local git=(git -c 'safe.directory=*' -C "$src")
-    if ! "${git[@]}" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    if [ -n "$main_id" ]; then
+        "${git[@]}" cat-file -e "$ref^{commit}" 2>/dev/null || "${git[@]}" fetch -q origin main 2>/dev/null || true
+        "${git[@]}" cat-file -e "$ref^{commit}" 2>/dev/null || die "$src has no commit $ref"
+    elif ! "${git[@]}" rev-parse -q --verify "$ref" >/dev/null; then
         "${git[@]}" fetch -q origin "refs/tags/$tag:refs/tags/$tag" || die "$repo has no tag $tag"
     fi
     local base sums want file got tmp os="${PLAT%-*}"
-    if [ -n "${GS_NATIVES_BASE:-}" ]; then base="$GS_NATIVES_BASE/$repo/releases/download/$tag"
+    if [ -n "$main_id" ]; then base="$main_base"
+    elif [ -n "${GS_NATIVES_BASE:-}" ]; then base="$GS_NATIVES_BASE/$repo/releases/download/$tag"
     else base="https://github.com/gamespice-platform/${repo#gs-}/releases/download/$tag"; fi
     tmp="$(mktemp -d "$CACHE/.build.XXXXXX" 2>/dev/null || { mkdir -p "$CACHE" && mktemp -d "$CACHE/.build.XXXXXX"; })"
     TMP="$tmp"
-    "${git[@]}" archive "$tag" "addons/$addon" | tar -x -C "$tmp" || die "git archive $repo $tag addons/$addon failed"
-    sums="$(curl -fsSL "$base/SHA256SUMS.natives")" || die "no $repo $tag release at $base"
+    "${git[@]}" archive "$ref" "addons/$addon" | tar -x -C "$tmp" || die "git archive $repo $tag addons/$addon failed"
+    sums="$(curl -fsSL "$base/SHA256SUMS.natives")" || die "no $repo $tag natives at $base"
     read -r want file <<< "$(awk -v p="-$PLAT.zip" 'substr($2, length($2)-length(p)+1)==p {print $1, $2; exit}' <<< "$sums")"
     [ -n "$file" ] || die "$repo $tag has no $PLAT library"
     curl -fsSL -o "$tmp/$file" "$base/$file" || die "could not download $base/$file"
