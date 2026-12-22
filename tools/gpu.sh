@@ -2844,7 +2844,7 @@ py_cmd() {
 	fi
 	local PY_ROOT="$REMOTE_HOME/gpu/py/root" PY_VENV="$REMOTE_HOME/gpu/py/venv"
 	echo "gpu.sh py: on $BOX_DESC: $*" >&2
-	"${SSH[@]}" "[ -x $PY_VENV/bin/python3 ] || { python3 -m venv $PY_VENV && $PY_VENV/bin/pip -q install numpy matplotlib pillow || { rm -rf $PY_VENV; false; }; }" >&2 ||
+	"${SSH[@]}" "{ [ -x $PY_VENV/bin/python3 ] || python3 -m venv $PY_VENV; } && { $PY_VENV/bin/python3 -c 'import numpy, matplotlib, PIL, scipy, trimesh' 2>/dev/null || $PY_VENV/bin/pip -q install numpy matplotlib pillow scipy trimesh; }" >&2 ||
 		die "py: could not make the venv on $BOX"
 	local rs=(-e "$RSH")
 	for d in "${stage[@]}"; do
@@ -2886,7 +2886,8 @@ py_cmd() {
 		args+=("$a")
 	done
 	local cmd
-	cmd="mkdir -p $(printf '%q' "$PY_ROOT$PWD") && cd $(printf '%q' "$PY_ROOT$PWD") && HOME=$(printf '%q' "$PY_ROOT$HOME") PYTHONPATH=$(printf '%q' "$PY_ROOT$ROOT/gs-map-convert")\${PYTHONPATH:+:\$PYTHONPATH} MPLBACKEND=Agg flock -o -s ~/gpu/.lock timeout ${GPU_TIMEOUT:-3600} $(printf '%q ' "${args[@]}")"
+	# 2026-12-21: one unwelded-mesh job grew to 76 GB and took the dev VM's network down; ph also hosts live services.
+	cmd="ulimit -v ${GPU_PY_MEM_KB:-33554432}; mkdir -p $(printf '%q' "$PY_ROOT$PWD") && cd $(printf '%q' "$PY_ROOT$PWD") && HOME=$(printf '%q' "$PY_ROOT$HOME") PYTHONPATH=$(printf '%q' "$PY_ROOT$ROOT/gs-map-convert")\${PYTHONPATH:+:\$PYTHONPATH} MPLBACKEND=Agg flock -o -s ~/gpu/.lock timeout ${GPU_TIMEOUT:-3600} $(printf '%q ' "${args[@]}")"
 	local rc=0
 	"${SSH[@]}" "bash -lc $(printf '%q' "$cmd")" || rc=$?
 	for d in "${pull[@]}"; do
