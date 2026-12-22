@@ -2023,13 +2023,15 @@ exit 0
 EOF
 
 # Failed copies of a worktree to a box (2026-11-08): after GPU_COPY_FAIL_MAX (5) failed rsyncs of THIS job
-# (worktree + command) to a box, that box is not offered the job again. State is a file per box and job in
+# (worktree + command) to a box, that box is not offered the job again. State is a file per box, job and submission in
 # $HEAVY_DIR, because heavy runs a fresh `offer` every 15 s. A successful copy resets the count.
+# The submission is the process that calls `offer` (heavy: pid + start time), so a new one starts at 0 (gpu-copyfail-stale-1).
 # The job is the `offer` command line (JOB_ARGS): offer_on bumped with its own unwrapped arguments while `offer` counted the
 # command line, so the two keys never met and no box was ever blocked (fixed 2026-11-15). A count is one read of the file:
 # another job may empty or remove it at any moment.
 job_hash() { printf '%s\n' "${PROJ_DIR:-$PWD}|$*" | md5sum | cut -c1-16; }
-copyfail_file() { local b=$1; shift; printf '%s/gpu-copyfail.%s.%s' "${HEAVY_DIR:-/var/tmp/heavy}" "$b" "$(job_hash "$@")"; }
+submission_id() { printf '%s-%s' "$PPID" "$(sed 's/.*) //' "/proc/$PPID/stat" 2>/dev/null | cut -d' ' -f20)"; }
+copyfail_file() { local b=$1; shift; printf '%s/gpu-copyfail.%s.%s.%s' "${HEAVY_DIR:-/var/tmp/heavy}" "$b" "$(job_hash "$@")" "$(submission_id)"; }
 copyfail_count() { local n; n=$(cat "$(copyfail_file "$@")" 2>/dev/null) || n=0; [[ $n =~ ^[0-9]+$ ]] || n=0; echo "$n"; }
 copyfail_bump() { local f n; f=$(copyfail_file "$@"); n=$(copyfail_count "$@"); mkdir -p "$(dirname "$f")"; echo $((n + 1)) >"$f"; }
 copyfail_reset() { rm -f "$(copyfail_file "$@")"; }

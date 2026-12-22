@@ -5,7 +5,7 @@
 #   heavy_dir_janitor.sh [-n]   delete the files below that were last modified more than HEAVY_JANITOR_AGE_DAYS ago.
 #                               -n lists what would go and the counts, deletes nothing.
 #   Files it touches (and nothing else in the dir):
-#     gpu-copyfail.<box>.<hash>   copy-failure counter gpu.sh bumps on each failed copy to a box (a job skips a box at GPU_COPY_FAIL_MAX)
+#     gpu-copyfail.<box>.<hash>.<submission>   copy-failure counter gpu.sh bumps on each failed copy to a box (a job skips a box at GPU_COPY_FAIL_MAX)
 #     gpu-infra.<box>.<hash>      infra-failure marker, same keying
 #     gpu-shot.<project>[.<box>].lock   per-project lock file a capture holds with flock; recreated by the next capture
 #   Never deleted: a file newer than the age; a file any process has open (a live job holds its lock or counter open);
