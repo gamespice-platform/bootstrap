@@ -76,6 +76,45 @@ expect "a waiting suite holds the next GPU job back" "" "$(timeout 2 bash -c "HO
 echo $(($(date +%s) - 100)) > "$home/gpu/quiet.end"
 expect "but not for good" late "$(excl 0 'echo late')"
 
+# 2026-12-23: a benchmark first in line for 7205 s on staging02. A job far past its estimate moved the plan on and on, and
+# suites that fitted the new plan kept starting. Past GPU_PLAN_MAX_S nothing that can delay the job may start.
+old_job() { sleep "$1" 5>&- & op=$!; echo "$(($(date +%s) - $2)) $(($(date +%s) - $3))" > "$home/gpu/.running/$op"; }
+line() { HOME=$home GPU_FAIR_T0=$(($(date +%s) - $1)) bash -c ". '$guard'; plan_excl echo gpu-ran" > "$home/out" 2>/dev/null 5>&- & ex=$!; until_ '[ -s "$home/gpu/plan" ]'; }
+reset; mkdir -p "$home/gpu/.running"
+exec 5>>"$home/gpu/.lock"; flock -s 5; old_job 60 1047 867
+line 7205
+expect "the plan still slides (half the age of the late job)" yes "$([ $(($(cat "$home/gpu/plan") - $(date +%s))) -gt 400 ] && echo yes)"
+expect "after 2 h in line no suite is let past" "BUSY a GPU job starts here before" "$(offer 300)"
+expect "nor a frame" "BUSY planned" "$(GPU_SHOT_EST_S=180 frame probe)"
+expect "nor a frame whose copy is made" "BUSY planned" "$(GPU_SHOT_EST_S=180 frame run)"
+expect "nor an import that has waited its 3 min" 197 "$(GPU_PLAN_PREP_S=0 shared 300 k prep 'echo no' 3; echo $?)"
+kill $op; old_job 60 8000 5000
+expect "2 min of work still fills the box while the old job overruns" ADMITTED "$(offer 100)"
+expect "GPU_PLAN_MAX_S=0 is the old rule" ADMITTED "$(GPU_PLAN_MAX_S=0 offer 300)"
+kill $op; old_job 60 10 5
+echo "$(($(date +%s) - 10)) $(($(date +%s) + 900))" > "$home/gpu/.running/$op"
+expect "work started after the deadline makes no room" "BUSY a GPU job starts here before" "$(offer 100)"
+echo "$(($(date +%s) - 7000)) $(($(date +%s) + 900))" > "$home/gpu/.running/$op"
+expect "work from before it does" ADMITTED "$(offer 300)"
+date +%s > "$home/gpu/quiet.end"
+kill $op
+expect "the suites' turn is short then" "BUSY a GPU job starts here before ADMITTED" "$(offer 1200 | cut -c1-33) $(offer 300)"
+exec 5>&-; wait $ex
+expect "it runs when the last old job lets go" gpu-ran "$(cat "$home/out")"
+# A job that has not waited long keeps its 15 minutes of backfill, never past the deadline.
+reset; mkdir -p "$home/gpu/.running"; exec 5>>"$home/gpu/.lock"; flock -s 5; old_job 60 1800 900
+line 600
+expect "before the deadline what ends by then starts" ADMITTED "$(offer 200)"
+expect "and nothing that would end after it" "BUSY a GPU job starts here before" "$(offer 400)"
+kill $op; exec 5>&-; wait $ex
+# The whole thing with short times: a stream of suites (est 1 s, 2 s real) must not hold a job past its deadline.
+stream() { while [ ! -e "$home/stop" ]; do HOME=$home GPU_PLAN_MAX_S=5 bash -c ". '$guard'; plan_fits 1 || exit 0; exec 9>>~/gpu/.lock; flock -n -s 9 || exit 0; plan_note 1; sleep 2; plan_unnote" 2>/dev/null & sleep 0.3; done; wait; }
+reset; rm -f "$home/stop"; stream & st=$!
+sleep 1; t0=$(date +%s); GPU_PLAN_MAX_S=5 excl 0 'echo in' > "$home/out" & ex=$!
+while ! grep -qs in "$home/out" && [ $(($(date +%s) - t0)) -lt 20 ]; do sleep 0.2; done; t1=$(($(date +%s) - t0)); : > "$home/stop"
+expect "a stream of suites holds it for the deadline, one old suite and one short one (5+2+2 s) at most" yes "$([ $t1 -le 12 ] && echo "yes, $t1 s" || echo "$t1 s")"
+wait $ex $st
+
 # Beside runs: one per key, two frames at once.
 reset
 shared 60 import.a cpu "sleep 3" & until_ '[ -n "$(ls "$home/gpu/.running" 2>/dev/null)" ]'

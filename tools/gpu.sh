@@ -218,7 +218,7 @@ set_box() {
 	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
 	ADAPT_COST=${GPU_ADAPT_COST:-$cost}
 	# Settings of reserve_state (GUARD_FN) for the remote shells.
-	RESERVE_ENV="GPU_PLAN=$(plan_on && echo 1 || echo 0) GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200}"
+	RESERVE_ENV="GPU_PLAN=$(plan_on && echo 1 || echo 0) GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200} GPU_PLAN_MAX_S=${GPU_PLAN_MAX_S:-900} GPU_PLAN_TURN_S=${GPU_PLAN_TURN_S:-300}"
 	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
@@ -1058,15 +1058,50 @@ plan_end() {
 	if [ "$q" -gt "$t" ] && [ "$(fair_suites "$(fair_dir)")" != 0 ]; then t=$q; fi
 	echo "$t"
 }
-# plan_fits <seconds>: may a shared job of this length start? Always without a waiting exclusive job (the plan is refreshed
-# every 10 s), and up to 30 min long in the first minute after an exclusive job, so long suites get their turn too.
+# plan_due: when the oldest waiting exclusive job has waited GPU_PLAN_MAX_S (900; 0 = no deadline); nothing when none waits. The
+# plan alone is no promise: every overrun moves it, the room that opens lets new work in, and that overruns too. A benchmark
+# pinned to staging02 stood first in line "starting in 460 s" for two hours (2026-12-23). The deadline comes from the ticket
+# (its first request), so it never moves, and it also covers jobs already in line under an older copy of this script.
+plan_due() {
+	local d f t
+	[ "${GPU_PLAN_MAX_S:-900}" -gt 0 ] || return 0
+	d=$(fair_dir)
+	for f in $(fair_live_excl "$d"); do
+		grep -q '^running' "$d/$f" 2>/dev/null && continue
+		kill -0 "${f##*.}" 2>/dev/null || continue
+		t=${f#excl.}; echo $((${t%%.*} + ${GPU_PLAN_MAX_S:-900})); return 0
+	done
+}
+plan_late() { local due; due=$(plan_due); [ -n "$due" ] && [ "$(date +%s)" -ge "$due" ]; }
+# plan_turn <seconds> <longest>: the first minute after an exclusive job, for shared jobs up to that long.
+plan_turn() { [ "$1" -le "$2" ] && [ $(($(date +%s) - $(reserve_get quiet.end))) -lt 60 ]; }
+# plan_fits <seconds>: may a shared job of this length start? Always without a waiting exclusive job. Otherwise it must be done by
+# the planned start (refreshed every 10 s) and by the deadline (plan_due). Past the deadline only what cannot delay the
+# waiting job starts: work that ends before a job from before the deadline is expected to, and up to 2 min of work while
+# such a job overruns. Jobs started later never make room, so the wait ends with the last job that ran at the deadline.
+# Suites get a turn after an exclusive job: up to 30 min long, GPU_PLAN_TURN_S (300) when the next one is past its deadline.
 plan_fits() {
-	local now
+	local now due plan= lim f s e over=0 turn=1800
 	[ "${GPU_PLAN:-0}" = 1 ] || return 0
-	[ -n "$(find "$HOME/gpu/plan" -newermt '60 seconds ago' 2>/dev/null)" ] || return 0
-	now=$(date +%s)
-	[ $((now + $1)) -gt "$(reserve_get plan)" ] || return 0
-	[ "$1" -le 1800 ] && [ $((now - $(reserve_get quiet.end))) -lt 60 ]
+	now=$(date +%s); due=$(plan_due)
+	[ -z "$(find "$HOME/gpu/plan" -newermt '60 seconds ago' 2>/dev/null)" ] || plan=$(reserve_get plan)
+	[ -n "$due$plan" ] || return 0
+	lim=$plan
+	if [ -n "$due" ]; then
+		lim=$due
+		for f in "$(plan_dir)"/*; do
+			s= e=; read -r s e 2>/dev/null < "$f"; [ -n "$e" ] && [ "$s" -le "$due" ] && kill -0 "${f##*/}" 2>/dev/null || continue
+			[ "$e" -gt "$now" ] || over=1
+			[ "$e" -le "$lim" ] || lim=$e
+		done
+		if [ -n "$plan" ] && [ "$plan" -lt "$lim" ]; then lim=$plan; fi
+		if [ "$now" -ge "$due" ]; then
+			turn=${GPU_PLAN_TURN_S:-300}
+			if [ "$over" = 1 ] && [ "$1" -le 120 ]; then return 0; fi
+		fi
+	fi
+	[ $((now + $1)) -gt "$lim" ] || return 0
+	plan_turn "$1" "$turn"
 }
 # plan_excl cmd...: run it with the box to itself. Exits 197 after GPU_PLAN_WAIT_S (0 = never) when it is not first in line or
 # its start is still that far off, so excl can look at the other box.
@@ -1102,7 +1137,7 @@ plan_excl() {
 			[ "$said" = "$pos" ] || { echo "gpu.sh: exclusive queue position $pos on $(hostname)" >&2; fair_holders >&2; }
 		fi
 		said=$pos
-		if [ "$cap" -gt 0 ] && [ $((now - from)) -ge "$cap" ] && { [ "$ahead" != 0 ] || [ $((t - now)) -gt "$cap" ]; }; then
+		if [ "$cap" -gt 0 ] && [ $((now - from)) -ge "$cap" ] && { [ "$ahead" != 0 ] || { [ $((t - now)) -gt "$cap" ] && ! plan_late; }; }; then
 			rm -f "$d/$me"; [ "$ahead" != 0 ] || rm -f "$HOME/gpu/plan"; exit 197
 		fi
 		sleep "${GPU_FAIR_POLL_S:-2}"
@@ -1113,8 +1148,8 @@ plan_excl() {
 	exit "$rc"
 }
 # plan_shared <seconds> <key> <prep|cpu|light> cmd...: run it beside the suites. One at a time per key; light takes a shot slot.
-# It waits up to 3 min for a start that fits the plan, then goes (an exclusive job may be waiting for this very import), and
-# never holds ~/gpu/.lock while it waits for something else.
+# It waits up to 3 min for a start that fits the plan, then goes unless an exclusive job is past its deadline (plan_due): then it
+# waits for that job, and after GPU_PLAN_MAX_S takes the suites' turn whatever its length. It never holds ~/gpu/.lock while it waits for something else.
 plan_shared() {
 	local est=$1 key=$2 class=$3 n=0 k cap=${GPU_PLAN_WAIT_S:-0} avail rc=0 got=; shift 3
 	local wo=(); [ "$cap" -gt 0 ] && wo=(-w "$cap")
@@ -1128,7 +1163,11 @@ plan_shared() {
 	n=0
 	while :; do
 		avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
-		if [ "${avail:-9}" -ge "${GPU_BESIDE_MIN_GB:-3}" ] && { [ "$n" -ge "${GPU_PLAN_PREP_S:-180}" ] || plan_fits "$est"; }; then break; fi
+		if [ "${avail:-9}" -ge "${GPU_BESIDE_MIN_GB:-3}" ]; then
+			plan_fits "$est" && break
+			[ "$n" -ge "${GPU_PLAN_PREP_S:-180}" ] && ! plan_late && break
+			[ "$n" -ge "${GPU_PLAN_MAX_S:-900}" ] && plan_turn 0 0 && break
+		fi
 		[ "$cap" = 0 ] || [ "$n" -lt "$cap" ] || exit 197
 		sleep 3; n=$((n + 3))
 	done
@@ -1146,7 +1185,7 @@ fair_pos() {
 		echo "exclusive #$i waiting $((now - t)) s ($(tr '\n' ' ' < "$d/$f"))"
 	done
 	if [ "${GPU_PLAN:-0}" = 1 ]; then
-		plan_fits 86400 || echo "planned: the next exclusive job starts in ~$(($(reserve_get plan) - now)) s; suites that fit before that still start"
+		plan_fits 86400 || echo "planned: the next exclusive job starts in ~$(($(reserve_get plan) - now)) s; suites that fit before that still start$(plan_late && echo " (past its deadline: only work that cannot delay it)")"
 		f=none
 	else f=$(reserve_state); fi
 	[ "$f" = none ] || echo "reserved by $(reserve_live) exclusive job(s) for $((now - $(reserve_get reserve.start))) s: $f"
@@ -2689,7 +2728,8 @@ mode=$1 project=$2 guard=$3 waits=$4 limit=$5; shift 5
 cd ~/gpu || exit 3
 if [ "$guard" = 1 ] && person_here; then exit 75; fi
 flock -n .gate true || { echo "BUSY a GPU job is waiting"; exit 75; }
-[ "$mode" != probe ] || plan_fits "${GPU_SHOT_EST_S:-180}" || { echo "BUSY planned for a GPU job"; exit 75; }
+# After the probe the copy is made, so the run itself is refused only when a GPU job is past its deadline (plan_due).
+{ [ "$mode" != probe ] && ! plan_late; } || plan_fits "${GPU_SHOT_EST_S:-180}" || { echo "BUSY planned for a GPU job"; exit 75; }
 exec 9>>.lock
 flock -s -w "$waits" 9 || { echo "BUSY a GPU job is running"; exit 75; }
 slot=
