@@ -12,6 +12,7 @@
 #   ./bootstrap.sh --list          what can be played
 #   ./bootstrap.sh --play fc    play one, offline, no server needed
 #   ./bootstrap.sh --export fc  build a RELEASE executable of any game into <game>/build/linux (a game with no export_presets gets a default preset; downloads the matching export template once, checksum-verified)
+#   ./bootstrap.sh --start-menu fc [args]  the client's start menu for a game, built from your checkouts (untagged work included)
 #   ./bootstrap.sh --play-export fc [args]  start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); args after the name go to the game and win (+bot_quota 16 --map dm_atrium)
 #   ./bootstrap.sh --links --copy  copy the addons instead of linking them
 #   GS_NATIVES=none ./bootstrap.sh skip the native libraries a game pins (# bootstrap-natives:); GDScript runs
@@ -1513,6 +1514,56 @@ play_game() {
     )
 }
 
+# --- The client's start menu (--start-menu) ---------------------------------
+# gs-server-deploy's shell pins its addons by tag (addons.lock), so --play (which runs a game
+# project) and an installed shell never show untagged start-menu work. This runs the shell from
+# a view of it under $PROJECTS_DIR/.start-menu whose addons are the sibling checkouts as they
+# are on disk; no shared checkout is touched.
+start_menu() {
+    local deploy="$PROJECTS_DIR/gs-server-deploy" view="$PROJECTS_DIR/.start-menu" slug="${1:-}" c
+    [ -f "$deploy/client/tmc_shell_start.gd" ] || {
+        echo "${RED}$deploy has no start menu yet. Run ./bootstrap.sh first.${OFF}" >&2; exit 2; }
+    [ -f "$PROJECTS_DIR/gs-menu/addons/gs_menu/start/gs_start_menu.gd" ] || {
+        echo "${RED}gs-menu has no start menu yet. Run ./bootstrap.sh first.${OFF}" >&2; exit 2; }
+    local bin; bin="$(find_godot)" || {
+        echo "${RED}Godot not found. Run ./bootstrap.sh --get-godot, or set GODOT=/path/to/godot.${OFF}" >&2; exit 3; }
+    if [ -n "$slug" ]; then
+        for c in "$slug" "game-$slug" "mg-$slug" "$(alias_target "$slug")"; do
+            [ -n "$c" ] && grep -q "\"$c\":" "$deploy/client/start.json" && { slug="$c"; break; }
+        done
+    fi
+
+    mkdir -p "$view/addons"
+    local e name repo a
+    for e in "$deploy"/*; do
+        name="${e##*/}"
+        case "$name" in addons|addons.bak-*|data|cfg|server|keys|games|dist|build.zip) continue ;; esac
+        ln -sfn "$e" "$view/$name"
+    done
+    find "$view/addons" -mindepth 1 -maxdepth 1 -type l -delete
+    while read -r repo _; do
+        case "$repo" in ''|'#'*) continue ;; esac
+        for a in "$PROJECTS_DIR/$repo"/addons/*; do
+            # A link or an ignored entry there is a dependency of that repository, not its own addon.
+            [ -d "$a" ] && [ ! -L "$a" ] || continue
+            git -C "$PROJECTS_DIR/$repo" check-ignore -q "addons/${a##*/}" && continue
+            ln -sfn "$a" "$view/addons/${a##*/}"
+        done
+    done < "$deploy/addons.lock"
+    [ -d "$view/cfg" ] || cp -r "$deploy/cfg.example" "$view/cfg"
+    # Self-host from the menu runs ./server (through bash).
+    sed "s|@GODOT@|$bin|g" "$deploy/tools/server.in" > "$view/server"
+
+    echo "${CYN}importing the client${OFF}"
+    local cap=(); command -v timeout >/dev/null && cap=(timeout 900)
+    ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$view" --import >/dev/null 2>&1 \
+        || echo "${YLW}the import pass failed; starting anyway${OFF}" >&2
+    local args=(); [ -z "$slug" ] || args=(--game "$slug")
+    args+=("${@:2}")
+    echo "${CYN}$bin --path $view -- ${args[*]-}${OFF}"
+    exec "$bin" --path "$view" -- ${args[@]+"${args[@]}"}
+}
+
 # --- Single maps (--map-get) -------------------------------------------------
 # The map packs are 1.2 GB; a map editor needs a few maps. --map-get fetches exactly those into
 # <game>/maps/dev/<map> (gitignored through .git/info/exclude, kept out of the export like maps/imported*)
@@ -2090,6 +2141,7 @@ while [ $# -gt 0 ]; do
         --games=*)  games_raw="$games_raw,${1#--games=}" ;;
         --addons=*) addons_raw="$addons_raw,${1#--addons=}" ;;
         --play)    ARGS+=("$@"); break ;;   # its argument is a game, not a selection
+        --start-menu) ARGS+=("$@"); break ;;      # a game, then the client's own arguments
         --export|--play-export) ARGS+=("$@"); break ;;   # a game, then (for --play-export) the game's own arguments
         -*)        ARGS+=("$1") ;;
         sync)      ARGS+=("$1") ;;
@@ -2263,7 +2315,7 @@ plan() {
 [ "$PLAN" = "1" ] && { plan; exit 0; }
 
 case "$mode" in
-    --list|--play|--export|--play-export|--check|--status|--tools|--import|--get-godot) : ;;   # must not create anything
+    --list|--play|--start-menu|--export|--play-export|--check|--status|--tools|--import|--get-godot) : ;;   # must not create anything
     *) mkdir -p "$PROJECTS_DIR" ;;
 esac
 
@@ -2316,6 +2368,9 @@ case "$mode" in
         [ $# -ge 2 ] || { list_games; exit 2; }
         play_game "${@:2}"
         ;;
+    --start-menu)
+        start_menu "${@:2}"
+        ;;
     --map-get)
         map_get "${MAP_SPECS[@]+"${MAP_SPECS[@]}"}"; exit $?
         ;;
@@ -2347,7 +2402,7 @@ case "$mode" in
         [ "$DO_IMPORT" = "1" ] && run_import
         ;;
     -h|--help)
-        sed -n '3,48p' "$REAL_SELF" | sed 's/^# \{0,1\}//'; exit 0
+        sed -n '3,49p' "$REAL_SELF" | sed 's/^# \{0,1\}//'; exit 0
         ;;
     *)
         echo "usage: $0 [names...|zees-games] [--games a,b] [--addons x,y] [--min|--zees-games-min] [--plan] [--links|--status|--check|--list|--play <game>|--export <game>|--play-export <game> [args]]" >&2; exit 2

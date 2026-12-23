@@ -12,6 +12,7 @@
         .\bootstrap.ps1 -List           what can be played
         .\bootstrap.ps1 -Play fc     play one, offline, no server needed
         .\bootstrap.ps1 -Export fc   build a RELEASE executable of any game into <game>\build\windows (a game with no export_presets gets a default preset; downloads the matching export template into .godot-bin, checksum-verified)
+        .\bootstrap.ps1 -StartMenu fc        the client's start menu for a game, built from your checkouts (untagged work included)
         .\bootstrap.ps1 -PlayExport fc [-PlayArgs '+bot_quota 16 --map dm_atrium']   start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); -PlayArgs go to the game and win; -Export with it rebuilds first
         .\bootstrap.ps1 -Links -Copy    copy the addons instead of linking them
         .\bootstrap.ps1 -Ssh            clone over SSH (to push from this machine); HTTPS is the default
@@ -128,6 +129,7 @@ param(
     [string[]]$Addons = @(),
     [string]$Play,
     [string]$Export,
+    [string]$StartMenu,
     [string[]]$MapGet = @(),
     [string]$MapVersion = '',
     [string]$PlayExport,
@@ -1720,6 +1722,59 @@ function Play-Game ($want) {
     finally { Restore-MapFolders $dir }
 }
 
+# --- The client's start menu (-StartMenu) -----------------------------------
+
+# gs-server-deploy's shell pins its addons by tag (addons.lock), so -Play (which runs a game
+# project) never shows untagged start-menu work. This runs the shell from a view of it under
+# <projects>\.start-menu whose addons are junctions to the sibling checkouts as they are.
+function Start-Menu ($want) {
+    $deploy = Join-Path $projectsDir 'gs-server-deploy'
+    $view = Join-Path $projectsDir '.start-menu'
+    if (-not (Test-Path (Join-Path $deploy 'client\tmc_shell_start.gd')) -or
+        -not (Test-Path (Join-Path $projectsDir 'gs-menu\addons\gs_menu\start\gs_start_menu.gd'))) {
+        Write-Host 'gs-server-deploy or gs-menu has no start menu yet. Run .\bootstrap.ps1 first.' -ForegroundColor Red
+        exit 2
+    }
+    $bin = Find-Godot
+    if (-not $bin) {
+        Write-Host 'Godot was not found. Run .\bootstrap.ps1 -GetGodot, or set $env:GODOT to the executable.' -ForegroundColor Red
+        exit 3
+    }
+    $slug = $want
+    $table = (Get-Content -Raw (Join-Path $deploy 'client\start.json') | ConvertFrom-Json).games
+    foreach ($c in @($want, "game-$want", "mg-$want", (Get-AliasTarget $want))) {
+        if ($c -and $table.PSObject.Properties[$c]) { $slug = $c; break }
+    }
+
+    $addons = Join-Path $view 'addons'
+    New-Item -ItemType Directory -Force -Path $addons | Out-Null
+    # Delete() on a junction removes the link and never its target.
+    Get-ChildItem $view, $addons -Force | Where-Object { $_.LinkType -eq 'Junction' } | ForEach-Object { $_.Delete() }
+    foreach ($e in Get-ChildItem $deploy) {
+        if ($e.Name -match '^(addons.*|data|cfg|server|keys|games|dist|build\.zip)$' -and $e.Name -ne 'addons.lock') { continue }
+        if ($e.PSIsContainer) { New-Item -ItemType Junction -Path (Join-Path $view $e.Name) -Target $e.FullName | Out-Null }
+        else { Copy-Item -Force $e.FullName (Join-Path $view $e.Name) }
+    }
+    foreach ($line in Get-Content (Join-Path $deploy 'addons.lock')) {
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $repo = Join-Path $projectsDir ($line -split '\s+')[0]
+        foreach ($a in Get-ChildItem (Join-Path $repo 'addons') -Directory -ErrorAction SilentlyContinue) {
+            # A link or an ignored entry there is a dependency of that repository, not its own addon.
+            if ($a.LinkType) { continue }
+            & git -C $repo check-ignore -q "addons/$($a.Name)"
+            if ($LASTEXITCODE -eq 0) { continue }
+            New-Item -ItemType Junction -Path (Join-Path $addons $a.Name) -Target $a.FullName -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+
+    Write-Host 'importing the client' -ForegroundColor Cyan
+    & $bin --headless --path $view --import 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host 'the import pass failed; starting anyway' -ForegroundColor Yellow }
+    $rest = @(); if ($slug) { $rest = @('--game', $slug) }
+    Write-Host "$bin --path $view -- $rest" -ForegroundColor Cyan
+    & $bin --path $view -- @rest
+}
+
 # --- Release export ---------------------------------------------------------
 
 # -Export <game> builds a RELEASE executable of a game (no editor, no debugger) and
@@ -2478,6 +2533,7 @@ if ($Plan)        { Show-Plan; exit 0 }
 # Runs first so the rest of this run, including -Import, finds it.
 if ($GetGodot)    { if (-not (Get-GodotLatest)) { $script:failed = $true } }
 if ($Play)        { Play-Game $Play; exit 0 }
+if ($StartMenu)   { Start-Menu $StartMenu; exit 0 }
 if ($mapGetAsked) { if (-not (Invoke-MapGet @($script:mapSpecs))) { exit 1 }; exit 0 }
 if ($Export)      { if (-not (Export-Game $Export)) { exit 1 }; if (-not $PlayExport) { exit 0 } }
 if ($PlayExport)  { Play-Export $PlayExport; exit 0 }
