@@ -3115,8 +3115,7 @@ offer_on() {
 		# test-logs may already belong to the next job. A box without it: the workspace dir.
 		local logsrc=${logsnap:-gpu/ws/$wsid/$project/.godot/test-logs}
 		if "${SSHQ[@]}" "[ -d '$logsrc' ]"; then
-			rsync -az -e "$RSH" "$HOST:$logsrc/" "$PROJ_DIR/.godot/test-logs/" ||
-				echo "gpu.sh: could not copy the suite logs back from $BOX" >&2
+			pull_back "the suite logs" -az --no-owner --no-group --omit-dir-times -e "$RSH" "$HOST:$logsrc/" "$PROJ_DIR/.godot/test-logs/"
 			[[ -z $logsnap ]] || "${SSHQ[@]}" "rm -rf '$logsnap'" </dev/null >/dev/null 2>&1 || true
 		else
 			echo "gpu.sh: no suite logs on $BOX: the run stopped before any suite started (see the output above, e.g. missing addons/.stores links: run hv, which links them first)" >&2
@@ -3133,9 +3132,8 @@ offer_on() {
 			local nfile; nfile=$(wc -l < "$cl")
 			if (( nfile >= 20000 )); then echo "gpu.sh: tool wrote $nfile+ files; not copying them back from $BOX (see ~/gpu/ws/$wsid/$project there)" >&2
 			elif (( nfile > 0 )); then
-				rsync -a --update --no-links --files-from="$cl" -e "$RSH" "$HOST:gpu/ws/$wsid/$project/" "$PROJ_DIR/" ||
-					echo "gpu.sh: could not copy the tool's $nfile written file(s) back from $BOX" >&2
-				echo "gpu.sh: copied $nfile file(s) written by the job back from $BOX" >&2
+				echo "gpu.sh: copying $nfile file(s) written by the job back from $BOX" >&2
+				pull_back "the tool's written files" -a --no-owner --no-group --omit-dir-times --update --no-links --files-from="$cl" -e "$RSH" "$HOST:gpu/ws/$wsid/$project/" "$PROJ_DIR/"
 			fi
 		fi
 		rm -f "$cl"
@@ -3532,6 +3530,26 @@ pull_report() {
 			echo "gpu.sh: could not copy ${#miss[@]} of $n file(s) of $what back from $BOX (rsync rc $prc), e.g. ${miss[*]:0:3}" >&2
 		fi
 		return 0
+	fi
+	echo "gpu.sh: could not copy $what back from $BOX (rsync rc $prc)" >&2
+}
+
+# pull_back <what> <rsync args...>: a copy-back. rc 23/24 is partial, so a dry run of the same transfer lists what has
+# still not arrived (size and time, so a stale local file counts): nothing left is said as such, else the files are named.
+pull_back() {
+	local what=$1 prc=0 drc=0 left; shift
+	rsync "$@" || prc=$?
+	(( prc != 0 )) || return 0
+	if [[ $prc == 23 || $prc == 24 ]]; then
+		left=$(rsync --dry-run --out-format='%n' "$@" 2>/dev/null) || drc=$?
+		left=$(grep -v '/$' <<<"$left" || true)
+		if [[ -n $left ]]; then
+			echo "gpu.sh: could not copy $(wc -l <<<"$left") file(s) of $what back from $BOX (rsync rc $prc), e.g. $(head -3 <<<"$left" | tr '\n' ' ')" >&2
+			return 0
+		elif (( drc == 0 )); then
+			echo "gpu.sh: $what: all files came back from $BOX (rsync rc $prc: attributes or vanished files only)" >&2
+			return 0
+		fi
 	fi
 	echo "gpu.sh: could not copy $what back from $BOX (rsync rc $prc)" >&2
 }
@@ -4048,8 +4066,7 @@ py_cmd() {
 	"${SSH[@]}" "bash -lc $(printf '%q' "$cmd")" || rc=$?
 	for d in "${pull[@]}"; do
 		mkdir -p "$d"
-		rsync -az --update --exclude '.git/' --exclude '.godot/' "${rs[@]}" "$HOST:$PY_ROOT$d/" "$d/" ||
-			echo "gpu.sh py: could not copy $d back from $BOX" >&2
+		pull_back "$d" -az --no-owner --no-group --omit-dir-times --update --exclude '.git/' --exclude '.godot/' "${rs[@]}" "$HOST:$PY_ROOT$d/" "$d/"
 	done
 	return "$rc"
 }

@@ -104,6 +104,11 @@ for w in proj 'proj~2' 'proj~3' 'proj~4'; do run_sync "$w" SLOW=1 > "$root/par.$
 wait
 n_ok=0; for w in proj 'proj~2' 'proj~3' 'proj~4'; do same "$w" && n_ok=$((n_ok + 1)); done
 [[ $(uploads) == 1 && $n_ok == 4 ]] && ok "4 concurrent jobs: 1 upload, 4 correct workspaces" || bad "concurrent: uploads=$(uploads) correct=$n_ok $(cat "$root"/par.*)"
+# 6b. two perf-style runs of one project at once, both into godot/<name> (gpu-rsync-same-project-1): no rc 23
+rm -f "$root/uploads"; echo six-b > "$p/a.txt"; par_rc=0; pids=()
+for n in 1 2; do run_sync godot/proj SYNC_FN=sync_tree SLOW=1 > "$root/pp.$n" 2>&1 & pids+=($!); done
+for i in "${pids[@]}"; do wait "$i" || par_rc=1; done
+[[ $par_rc == 0 && $(uploads) == 1 && $(cat "$box/gpu/godot/proj/a.txt") == six-b ]] && ok "2 concurrent runs of one project into godot/<name>: both succeed, 1 upload" || bad "concurrent project: rc=$par_rc uploads=$(uploads) $(cat "$root"/pp.*)"
 # 7. the box side refuses a copy whose stamp is not the tree asked for
 out=$(cd "$box" && HOME=$box bash -c "$(sed -n '/^read -r -d .. WS_FROM_SRC/,/^EOF$/p' "$src" | sed '1d;$d')" _ 'proj~src' proj 'ws/proj~5/proj' deadbeef x 2>&1); rc=$?
 [[ $rc == 5 && ! -e $box/gpu/ws/proj~5/proj/a.txt ]] && ok "box: stale stamp refused, nothing copied" || bad "box stale stamp: rc=$rc out=$out"
