@@ -45,8 +45,8 @@
 #                                            run a screenshot tool on whichever box is free, Forward+ on Vulkan on the
 #                                            NVIDIA card (godot/xvfb-run shims add the flags; the card is found by name),
 #                                            and copy every new *.png back to the same path. --stage/--pull copy extra
-#                                            directories over/back (same absolute path). No box: one WARN line, runs here.
-#                                            GPU_OFFLOAD=0 stays local. heavy calls `route` for tools/screenshot*.sh, tools/camera_check*.sh,
+#                                            directories over/back (same absolute path). No box: exit 75, nothing is rendered here
+#                                            (GPU_LLVMPIPE_OK=1 renders on the CPU). GPU_OFFLOAD=0 stays local. heavy calls `route` for tools/screenshot*.sh, tools/camera_check*.sh,
 #                                            tools/render*.sh, tools/filmstrip*.sh, tools/*_shot.sh, tools/*_shots.sh,
 #                                            tools/*_screenshot.sh, tools/*_preview.sh, tools/*killview*.sh, tools/verify_ui*.sh,
 #                                            tools/shot*.sh and game.sh shot before it takes a local slot. Each game's own
@@ -2562,12 +2562,21 @@ shot_on() {
 	exit "$rc"
 }
 
+# May the shot in UW_ENV/UW_REST (see unwrap) render here although no box took it? Yes when asked to stay
+# local (GPU_OFFLOAD=0), opted in (GPU_LLVMPIPE_OK=1), or for the llvmpipe goldens of tools/visual_check.sh.
+llvmpipe_ok() {
+	local kv
+	[[ ${GPU_LLVMPIPE_OK:-0} == 1 ]] && return 0
+	for kv in "${UW_ENV[@]}"; do [[ $kv == GPU_LLVMPIPE_OK=1 || $kv == GPU_OFFLOAD=0 ]] && return 0; done
+	[[ ${UW_REST[0]#./} == tools/visual_check.sh ]]
+}
+
 # gpu.sh shot [--route] [--stage DIR]... [--pull DIR]... [--timeout SEC] <project> <command...>
 # The command runs in the project's folder on a box, and is `tools/*.sh`, `xvfb-run ...` or
 # `godot ...`. Every new or changed *.png under the project comes back to the same path.
 # Neither box taking it (down, busy for GPU_SHOT_WAIT seconds, a person at the desktop)
-# runs it here with one WARN line; with --route (heavy's hook) that is exit 75 instead, so
-# heavy queues it locally as it always did.
+# is exit 75 (79 with --route, heavy's hook) unless llvmpipe_ok allows rendering here, which
+# prints one WARN line (with --route: exit 75, so heavy queues it locally).
 shot_cmd() {
 	local route=0 limit=${GPU_SHOT_TIMEOUT:-900} b rc deadline lf warn=
 	SHOT_STAGE=() SHOT_PULL=()
@@ -2629,6 +2638,12 @@ shot_cmd() {
 		done
 		rm -f "$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null
 		warn=${warn:-no GPU box took the frame (down, busy or in use)}
+	fi
+	if [[ -n $warn ]] && ! llvmpipe_ok; then
+		echo "gpu.sh: REFUSED $project: $warn; not rendering on this VM's CPU (llvmpipe). Retry later, or set GPU_LLVMPIPE_OK=1 to render here anyway" >&2
+		# heavy's hook reads 75 as "queue it here", so a refusal is 79 there; heavy turns it into 75.
+		[[ $route == 1 ]] && exit 79
+		exit 75
 	fi
 	if [[ $route == 1 ]]; then
 		[[ -z $warn ]] || echo "gpu.sh: WARN $warn; rendering on dev02's CPU (llvmpipe), not a real GPU" >&2
