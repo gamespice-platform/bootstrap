@@ -2072,6 +2072,7 @@ function Invoke-MapGet ($specs) {
     }
     $work = Join-Path ([IO.Path]::GetTempPath()) ("gs-map-get-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $oldPin = $env:GS_CDN_PIN   # the pin below is this map fetch's alone: $env: outlives the script in the caller's shell
     try {
         $pyArgs = @('-I', (Join-Path $repoDir 'tools\map_get.py'), '--game', $dir, '--out', $work, '--version', $MapVersion) + $repoArgs + @($specs)
         if ($py -eq 'py') { $pyArgs = @('-3') + $pyArgs }
@@ -2098,7 +2099,7 @@ function Invoke-MapGet ($specs) {
         Update-ExportFilters $dir
         Ok 'map-get' "recorded in $(Join-Path $dir 'maps.dev.lock')"
         return $true
-    } finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
+    } finally { $env:GS_CDN_PIN = $oldPin; Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
 
 function Export-Game ($want) {

@@ -1,5 +1,6 @@
 # One object of a content lock, hash-checked (gs-source it; needs $bases, the list of CDN bases, and tools\gs_download.ps1 loaded).
 #   Fetch <rel> <dest> <sha> [<lock entry>] [<progress>]   to <dest> through <dest>.part, 4 tries over the bases
+#   <sha> 'unpinned' with no lock entry accepts any bytes (a dev-latest manifest, whose hash is not known beforehand).
 # Shared by tools\fetch_lock.ps1 and by each of its parallel download runspaces, so every file goes through the same checks.
 # Windows PowerShell 5.1 and pwsh 7.
 function Get-Sha([string]$p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower() }
@@ -50,7 +51,7 @@ function Fetch([string]$rel, [string]$dest, [string]$sha, $entry = $null, $prog 
             }
             # The site stores some objects gzip-encoded and a CDN may send them as-is; the sha256 names the decoded bytes.
             if ((Get-Sha $part) -ne $sha -and (Test-Gzip $part)) { Expand-Gzip $part }
-            if ((Get-Sha $part) -eq $sha) { Move-Item -Force $part $dest; return }
+            if ($sha -eq 'unpinned' -or (Get-Sha $part) -eq $sha) { Move-Item -Force $part $dest; return }
             Remove-Item -Force $part
             throw "hash mismatch for $b/$rel"
         } catch {

@@ -8,6 +8,7 @@
 # -Jobs N / $env:GS_FETCH_JOBS (default 8): downloads in flight at once across all packs; 0 = unlimited, 1 = one file at a time as before.
 # Every file is still hash-checked and a failed pack is named on the error stream (exit 1) while the others carry on.
 # gs-bootstrap\.env, the lock's origin and mirrors, https://content.gamespice.net. (-Skip is the older name of -Except.)
+# A non-prod CDN replaces a kind "pack" pin with its "-dev.N" latest.json version; $env:GS_CDN_PIN=1 keeps the pins.
 param([Parameter(Mandatory)][string]$Lock, [string]$Root, [string]$From, [string]$Cdn, [string]$Cfg, [string]$Packs, [int]$Jobs = -1,
       [Alias('Skip')][string[]]$Except = @(), [string[]]$Only = @(), [switch]$List, [switch]$TrustDevCa, [switch]$KeepExisting)
 # -File passes `-Only a,b` as ONE string "a,b"; split it so both forms of calling work (5.1 and 7).
@@ -43,6 +44,19 @@ $bases = if ($From) { @($From) } elseif ($doc.origin) { @($doc.origin) + @($doc.
 $bases = @($bases | ForEach-Object { $_.TrimEnd('/') })
 
 . (Join-Path $PSScriptRoot 'fetch_object.ps1')
+
+# DEV LATEST, as fetch_lock.sh: a non-prod CDN (GS_CDN_URL / -Cdn / -From URL) is asked for each pack's latest.json; a newest version
+# named "...-dev.N" replaces the lock's pin FOR THIS FETCH ONLY (the lock file is never written). Its manifest hash is not pinned
+# (the dev site signs with its own key; the client still verifies the signature when it mounts). GS_CDN_PIN=1 keeps the pins.
+$devLatest = ($From -match '^http') -and ($From -notmatch 'content\.gamespice\.net|dotgames\.org') -and ($env:GS_CDN_PIN -ne '1')
+function Get-DevLatest([string]$id) {
+    try {
+        $json = Wait-GSTask ((Get-GSHttp).GetStringAsync("$($bases[0])/$id/latest.json")) (Get-GSStallSeconds) $id
+        $v = [string]($json | ConvertFrom-Json).version
+        if ($v.Contains('-dev.')) { return $v }
+    } catch { }
+    ''
+}
 
 # The download lists: remove: entries, and the pack: entries of a list without merge: true (what fetch_lock.sh reads the same way).
 if (-not $Cfg -and (Test-Path (Join-Path $lockDir 'cfg'))) { $Cfg = Join-Path $lockDir 'cfg' }
@@ -95,17 +109,25 @@ foreach ($p in $doc.packs) {
     $kind = if ($p.kind) { $p.kind } else { 'pack' }
     $why = Why $p
     if ($List) { Write-Host ("{0} {1} {2} {3}" -f $(if ($why) { 'skip ' } else { 'fetch' }), $p.id, $p.version, $why); continue }
+    $unpinned = $false
+    if ($devLatest -and $kind -eq 'pack') {
+        $dv = Get-DevLatest $p.id
+        if ($dv -and $dv -cne $p.version) {
+            Write-Host "dev-latest $($p.id) $($p.version) -> $dv (unpinned, lock untouched)"
+            $p.version = $dv; $unpinned = $true   # in memory only
+        }
+    }
     if ($kind -eq 'pack' -and -not $Packs) { continue }
     if ($kind -ne 'store' -and $kind -ne 'pack') { continue }
     if ($why) { Write-Host "skip $($p.id) ($why)"; continue }
-    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(Pin $p $bases[0])$(if ($kind -ne 'pack' -and $p.into) { ' assets-only' })"
+    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(if ($unpinned) { 'dev-latest' } else { Pin $p $bases[0] })$(if ($kind -ne 'pack' -and $p.into) { ' assets-only' })"
     $out = if ($kind -eq 'pack') { Join-Path $Packs $pre } else { Join-Path $Root $p.into }
     $stamp = Join-Path $out '.gs-pack'
     if ($kind -ne 'pack' -and $p.into -and (Test-Path $out)) { Get-ChildItem -Path $out -Recurse -Filter project.godot -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -Force $_.FullName; Write-Host "removed nested project.godot $($_.FullName)" } }
     if (-not $KeepExisting -and (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $want)) { Write-Host "have $($p.id) $($p.version)"; continue }
     try {
         $man = if ($kind -eq 'pack') { Join-Path $out 'manifest.json' } else { Join-Path $out ".manifest.$([guid]::NewGuid().ToString('N').Substring(0,12)).json" }
-        Fetch "$pre/manifest.json" $man '' $p
+        if ($unpinned) { Fetch "$pre/manifest.json" $man 'unpinned' } else { Fetch "$pre/manifest.json" $man '' $p }
         $pad = (Get-Content -Raw $man | ConvertFrom-Json).payload.Replace('-', '+').Replace('_', '/')
         $pad += '=' * ((4 - $pad.Length % 4) % 4)
         $files = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pad)) | ConvertFrom-Json).files
