@@ -79,6 +79,17 @@ expect "fake VRAM" "refuse 1.0 10.2 12 vram=91%" "$(GPU_FAKE_CPU=- GPU_FAKE_VRAM
 rm -f "$home/gpu/adapt.1.closed"
 rm -f "$home/gpu/util.tsv"
 export GPU_FAKE_CPU=- GPU_FAKE_GPU=-
+# 2026-12-22: ph's own settings, from set_box itself: at the 91% CPU / 46 suites that timed suites out it must refuse.
+boxfn=$home/box.sh; sed -n '/^adapt_mode() {/,/^}/p;/^set_box() {/,/^}/p' "$here/tools/gpu.sh" > "$boxfn"
+benv() { bash -c "SSH_OPTS=() PROBE_T=5; . '$boxfn'; set_box $1; echo \"\$ADAPT_ENV\"; echo \"\$SUITE_CEIL \$SUITE_MAX_GB \$ADAPT_COST\""; }
+expect "ph limits" "64 12 1.5" "$(benv ph | tail -1)"
+ph() { rm -f "$home/gpu/adapt.1.closed"; env $(benv ph | head -1) HOME="$home" GPU_FAKE_THREADS=40 GPU_FAKE_NOW=1000 GPU_FAKE_LOAD=40 "$@" bash -c ". '$guard'; adapt_check \$GPU_ADAPT_COST 1"; }
+expect "ph refuses at 77% CPU" "refuse 30.8 30.0" "$(ph GPU_FAKE_CPU=77 GPU_FAKE_SUITES=46)"
+expect "ph fills up to 70%" "admit 28.0 30.0" "$(ph GPU_FAKE_CPU=70 GPU_FAKE_SUITES=46)"
+expect "ph stops at 15% CPU pressure" "refuse 20.0 30.0 40 psi-cpu=16%" "$(ph GPU_FAKE_CPU=50 GPU_FAKE_SUITES=40 GPU_FAKE_PSI="16 0 0")"
+printf '%s\n' 990 980 970 960 950 940 930 920 > "$home/gpu/adapt.starts"
+expect "ph: 8 starts count a core each" "refuse 28.8 30.0" "$(ph GPU_FAKE_CPU=52 GPU_FAKE_SUITES=46)"
+rm -f "$home/gpu/adapt.starts" "$home/gpu/adapt.1.closed"
 expect "adapt_room" "8" "$(HOME=$home GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
 expect "adapt_room under pressure" "0" "$(HOME=$home GPU_FAKE_PSI="0 50 0" GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
 

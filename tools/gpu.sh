@@ -188,30 +188,34 @@ adapt_mode() {
 }
 set_box() {
 	BOX=$1
-	local hi=85 lo=80 ramp=90
+	local hi=85 lo=80 ramp=90 cost=1 smin=0.5 psicpu=25
 	case $BOX in
 		staging)   HOST=gamedev@staging.deacon.internal;   BOX_DESC="the laptop (staging)"
 		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_CEIL=${GPU_SUITE_CEIL:-12} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-4} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-2} RT_MAX=${GPU_RT_MAX:-1} RT_BUSY=${GPU_RT_BUSY:-3} ;;
 		staging02) HOST=gamedev@staging02.deacon.internal; BOX_DESC="the desktop (staging02)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-12} SUITE_CEIL=${GPU_SUITE_CEIL:-16} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=1
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-12} SUITE_CEIL=${GPU_SUITE_CEIL:-16} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-8} DESKTOP_GUARD=1
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-3} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-4} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-5} ;;
 		# ph-tmc-dev (2026-11-07): a build/test VM, no GPU, 40 vCPUs, 112 GB, 320 GB disk. Suites and python jobs only (it is in
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-96} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-12} DESKTOP_GUARD=0
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-16} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
-		           # 2026-12-22: % of measured CPU (adapt_check), no longer of load1, so 100/85 became 90/85.
-		           hi=90 lo=85 ramp=60 ;;
+		           # 2026-12-22: 90/85 of measured CPU with a half-core start and a ceiling of 96 took ph to load 107 on 40
+		           # threads at 91% CPU, and suites timed out: every start is an import of 1-4 cores a minute later. Now 75/68,
+		           # a start counts 1-1.5 cores for 90 s, CPU pressure stops starts at 15%, ceiling 64; the overflow goes to
+		           # the GPU boxes. The per-suite cap went 6 -> 12 GB: the "out of memory" kills were that cap (zombie-zone's
+		           # headless_solo_edit) while 65 GB were free.
+		           hi=75 lo=68 cost=1.5 smin=1 psicpu=15 ;;
 		*) die "unknown GPU_BOX '$BOX' (staging, staging02 or ph)" ;;
 	esac
 	HOST=${GPU_HOST:-$HOST}
 	ADAPT=$(adapt_mode)
 	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
-	BOX_ADAPT_HI=${GPU_ADAPT_HI:-$hi}
+	ADAPT_COST=${GPU_ADAPT_COST:-$cost}
 	# Settings of reserve_state (GUARD_FN) for the remote shells.
 	RESERVE_ENV="GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200}"
-	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=${GPU_ADAPT_COST:-1} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
+	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
 }
@@ -1117,7 +1121,7 @@ PY
 #           an admission under the low mark opens it again), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
 #           or VRAM used >= GPU_ADAPT_VRAM_MAX % (90; 2026-12-11, from util.tsv vram_used/vram_total)
 #   2026-12-22: a recent start counts as the measured CPU per running suite (cpu cores / suites of the same row, from 4
-#           suites on), kept between GPU_ADAPT_START_MIN (0.5) and cost: ph ran 61 suites on 28 cores, and a full core
+#           suites on), kept between GPU_ADAPT_START_MIN (0.5; ph 1) and cost (1; ph 1.5): ph ran 61 suites on 28 cores, and a full core
 #           for each start of the last minute refused suites at 69% CPU.
 #   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
 # cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1.
@@ -2043,7 +2047,7 @@ EOF
 # state is ok, mem (free slots but not the memory beyond the reserve), gpu (an exclusive GPU job holds it), gate (one is waiting), reserved (one has picked it, reserve_state), person (the desktop
 # guard), or full. Used to send a job to the box with the most room, and by `capacity`/`status`.
 box_capacity() {
-	"${SSHQ[@]}" "bash -c $(printf '%q' "GPU_ADAPT_HI=$BOX_ADAPT_HI ${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
+	"${SSHQ[@]}" "bash -c $(printf '%q' "${ADAPT_ENV:-}"$'\n'"$GUARD_FN"$'\n''cd ~/gpu 2>/dev/null || { echo "0 0 0 nodir"; exit 0; }
 slots=$1 guard=$2 reserve=$3 need=$4 adapt=$5 cost=$6; free=0; state=ok
 # 2026-12-05: a dead disk under ~/gpu (PH sdb I/O errors) made every lock open fail, which read as state gpu, 0/64
 # slots and blank running lines. A failing write probe is state io: the box is out, not busy.
@@ -2063,7 +2067,7 @@ exec 9>>.lock; flock -n -s 9 || state=gpu
 [ $state = ok ] && [ "$guard" = 1 ] && person_here && state=person
 [ $state = ok ] && [ "$free" = 0 ] && state=full
 [ $state = ok ] || free=0
-echo "$free $slots $avail $state $(util_now)"') _ $SCAN_SLOTS $DESKTOP_GUARD $SUITE_RESERVE_GB $SUITE_MIN_GB $ADAPT ${GPU_ADAPT_COST:-1}" 2>/dev/null || echo "0 0 0 down"
+echo "$free $slots $avail $state $(util_now)"') _ $SCAN_SLOTS $DESKTOP_GUARD $SUITE_RESERVE_GB $SUITE_MIN_GB $ADAPT $ADAPT_COST" 2>/dev/null || echo "0 0 0 down"
 }
 
 # Makes ws/<project>/<project> on a box before the first copy, and for a worktree whose
