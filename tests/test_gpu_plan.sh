@@ -77,6 +77,34 @@ expect "the capture still ends well" "__GPU_SHOT_RC=0" "$(tail -1 "$home/shot.ou
 expect "its render time is kept" yes "$([ "$(cat "$home/gpu/shot/proj.took")" -ge 2 ] && echo yes)"
 expect "and no record or waiter stays behind" "0" "$(ls "$home/gpu/.running" "$home/gpu/.waiters" | grep -c '[0-9]$')"
 
+# One tool, several renders: a GPU job past its deadline goes in between two of them (2026-12-23: scope shots held staging02 for
+# all their renders together, up to an hour, with a benchmark waiting and no suite running).
+renders() { # <limit> <tool script>: the capture in the background; the order of things is in $home/order
+	reset; mkdir -p "$home/gpu/bin" "$home/gpu/shot/proj"; rm -f "$home/order"
+	printf '#!/bin/sh\ncase "$*" in *--import*) exit 0 ;; esac\necho render >> "$HOME/order"; sleep 2; echo end >> "$HOME/order"\n' > "$home/gpu/bin/godot"; chmod +x "$home/gpu/bin/godot"
+	HOME=$home timeout 60 bash "$home/full.sh" run proj 0 5 "$1" sh -c "$2" > "$home/shot.out" 2>&1 & sh=$!
+	until_ 'grep -qs render "$home/order"'; }
+late_gpu() { ( HOME=$home GPU_FAIR_T0=$(($(date +%s) - 1500)) timeout 40 bash -c ". '$guard'; plan_excl sh -c 'echo gpu >> $home/order; sleep ${1:-1}; echo gpu-end >> $home/order'" >/dev/null 2>&1 ) & ex=$!; }
+order() { tr '\n' ' ' < "$home/order"; }
+renders 60 'godot a; godot b; godot c; exit 4'; late_gpu; wait $sh; wait $ex
+expect "a late GPU job goes between two renders of one tool" "render end gpu gpu-end render end render end " "$(order)"
+expect "the tool's exit code comes back" "__GPU_SHOT_RC=4" "$(tail -1 "$home/shot.out")"
+expect "and nothing stays behind" "0" "$(ls "$home/gpu/.running" "$home/gpu/.waiters" "$home/gpu/.yield" | grep -c '[0-9]$')"
+renders 60 'godot a & godot b & wait; godot c'; late_gpu; wait $sh; wait $ex
+expect "renders side by side end first" "render render end end gpu gpu-end render end " "$(order)"
+tool='for i in 1 2 3 4 5 6; do godot $i; done'
+renders 60 "$tool"; mkdir -p "$home/gpu/shot/proj2"
+HOME=$home timeout 60 bash "$home/full.sh" run proj2 0 5 60 sh -c "$tool" > "$home/shot2.out" 2>&1 & s2=$!
+until_ '[ "$(ls "$home/gpu/.yield" | wc -l)" = 2 ]'; late_gpu; wait $sh $s2; wait $ex
+expect "two captures make room together, not one for the other" yes "$([ "$(sed -n '/^gpu$/=' "$home/order")" -le 16 ] && [ "$(grep -A1 '^gpu$' "$home/order" | tail -1)" = gpu-end ] && echo yes || order)"
+expect "and both finish" "__GPU_SHOT_RC=0 __GPU_SHOT_RC=0" "$(tail -1 "$home/shot.out") $(tail -1 "$home/shot2.out")"
+renders 7 'godot a; godot b'; late_gpu 5; wait $sh; wait $ex
+expect "the time it waited does not count towards its limit" "__GPU_SHOT_RC=0" "$(tail -1 "$home/shot.out")"
+renders 3 'godot a; godot b; godot c'; wait $sh
+expect "the limit still ends it" "__GPU_SHOT_RC=124" "$(tail -1 "$home/shot.out")"
+export GPU_PLAN=0; renders 60 'godot a; godot b'; wait $sh; export GPU_PLAN=1
+expect "GPU_PLAN=0 renders as before" "render end render end  __GPU_SHOT_RC=0" "$(order) $(tail -1 "$home/shot.out")"
+
 # Giving up, dead ssh, overruns.
 reset
 shared 5000 import.a prep "sleep 5" & sh=$!

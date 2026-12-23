@@ -1350,12 +1350,14 @@ PY
 #           disk: in 24 h ph spent 129 minutes at load >= 85% of its threads with the CPU under 70%, refusing suites.
 #           What load1 warned of is measured directly instead, from /proc/pressure (some avg60): no start while CPU
 #           >= GPU_ADAPT_PSI_CPU (25), I/O >= GPU_ADAPT_PSI_IO (40) or memory >= GPU_ADAPT_PSI_MEM (10) %.
-#   limit = threads x GPU_ADAPT_HI % (85), or GPU_ADAPT_LO % (80) while closed (hysteresis: a refusal closes the box,
-#           an admission under the low mark opens it again), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
+#   limit = threads x GPU_ADAPT_HI % (85), or GPU_ADAPT_LO % (80) while closed (hysteresis on the measured CPU
+#           alone: used without the starts + cost over HI closes the box, under LO opens it), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
 #           or VRAM used >= GPU_ADAPT_VRAM_MAX % (90; 2026-12-11, from util.tsv vram_used/vram_total)
 #   2026-12-22: a recent start counts as the measured CPU per running suite (cpu cores / suites of the same row, from 4
 #           suites on), kept between GPU_ADAPT_START_MIN (0.5; ph 1) and cost (1; ph 1.5): ph ran 61 suites on 28 cores, and a full core
 #           for each start of the last minute refused suites at 69% CPU.
+#   2026-12-23: any refusal used to close the box, also one caused by the starts alone. ph, at 53-60% CPU with 10 suites waiting,
+#           took a few at once, refused the next for their charge, and then held to the low limit until the charge had expired.
 #   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
 # cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1.
 # It prints "<admit|refuse|static> <used> <limit> <threads> <reason>"; it returns 1 (static decides) when the box
@@ -1398,15 +1400,18 @@ adapt_check() { # <cost> <mode 1|log>
 	v=$(awk -v psi="$psi" -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" -v ns="$ns" -v smin="${GPU_ADAPT_START_MIN:-0.5}" \
 		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-80}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" -v vmax="${GPU_ADAPT_VRAM_MAX:-90}" 'BEGIN {
 		used = (cpu != "-") ? cpu * thr / 100 : ld + 0
+		if (used + cost > thr * hi / 100) shut = 1; else if (used + cost <= thr * lo / 100) shut = 0; else shut = closed + 0
 		start = cost + 0
 		if (cpu != "-" && ns != "-" && ns + 0 >= 4) { start = used / ns; if (start < smin + 0) start = smin + 0; if (start > cost + 0) start = cost + 0 }
-		used += start * recent; lim = thr * (closed ? lo : hi) / 100
+		used += start * recent; lim = thr * (closed && shut ? lo : hi) / 100
+		printf "%d ", shut
 		if (gpu != "-" && gpu + 0 >= gmax) { printf "refuse %.1f %.1f %d gpu=%s%%", used, lim, thr, gpu; exit }
 		if (vram != "-" && vram + 0 >= vmax) { printf "refuse %.1f %.1f %d vram=%s%%", used, lim, thr, vram; exit }
 		if (psi != "") { printf "refuse %.1f %.1f %d %s", used, lim, thr, psi; exit }
 		if (used + cost <= lim) printf "admit %.1f %.1f %d %s", used, lim, thr, (closed ? "reopened" : "headroom")
-		else printf "refuse %.1f %.1f %d %s", used, lim, thr, (closed ? "closed" : "cpu") }')
-	case $v in refuse*) : > "$st" 2>/dev/null ;; admit*) rm -f "$st" ;; *) echo "static - - - no-verdict"; return 1 ;; esac
+		else printf "refuse %.1f %.1f %d %s", used, lim, thr, (!shut ? "starts" : closed ? "closed" : "cpu") }')
+	case $v in "1 "*) : > "$st" 2>/dev/null ;; "0 "*) rm -f "$st" ;; *) echo "static - - - no-verdict"; return 1 ;; esac
+	v=${v#* }
 	echo "$v"
 }
 # adapt_room <cost>: how many more jobs the CPU headroom takes now (no state change; capacity and status use it).
@@ -2801,6 +2806,14 @@ idx=${idx:-0}
 cat > shot-shim/godot <<'SHIM'
 #!/bin/sh
 real=$HOME/gpu/bin/godot
+# Every render after the tool's first asks run_yielding (below) whether it may start; the answer is ask.<pid> becoming run.<pid>.
+if [ -d "${SHOT_YIELD:-}" ]; then
+	: > "$SHOT_YIELD/run.$$"
+	if ! mkdir "$SHOT_YIELD/used" 2>/dev/null; then
+		mv "$SHOT_YIELD/run.$$" "$SHOT_YIELD/ask.$$"
+		while [ -e "$SHOT_YIELD/ask.$$" ] && kill -0 "${SHOT_YIELD##*/}" 2>/dev/null; do sleep 0.3; done
+	fi
+fi
 m= d= g= c= o=
 for a in "$@"; do
 	case $a in
@@ -2855,9 +2868,48 @@ share_park; share_take "$(shot_est run)" "shot $project"
 touch ../"$project".stamp
 sleep 1
 t0=$(date +%s)
-timeout -k 15 "$limit" "$@" </dev/null 8>&- 9>&- {f}>&-
+paused=0
+# run_yielding cmd...: the tool, giving the box up between two of its renders when a GPU job is past its deadline. One
+# capture tool held staging02 for all its renders together, up to an hour, with a benchmark waiting and no suite running (2026-12-23).
+# It yields only when that lets the job in: no render of its own is running, and nothing else but captures that yield too.
+# If something else runs, its record is renewed instead, so it no longer makes room for others (plan_fits), and it goes on.
+# The time it waits does not count towards <limit>.
+run_yielding() {
+	local y=$HOME/gpu/.yield/$$ tp a p f busy est=120 cut= rc=0 w0
+	for f in "$HOME"/gpu/.yield/*; do kill -0 "${f##*/}" 2>/dev/null || rm -rf "$f"; done
+	rm -rf "$y"; mkdir -p "$y" || return 3
+	trap 'plan_unnote; rm -rf "$HOME/gpu/.yield/$$"' EXIT
+	SHOT_YIELD=$y timeout -k 15 $((limit + 7200)) "$@" </dev/null 8>&- 9>&- {f_slot}>&- &
+	tp=$!
+	while kill -0 "$tp" 2>/dev/null; do
+		if [ -z "$cut" ] && [ $(($(date +%s) - t0 - paused)) -ge "$limit" ]; then cut=1; kill "$tp" 2>/dev/null; fi
+		for a in "$y"/ask.*; do
+			[ -e "$a" ] || continue
+			p=${a##*.}; kill -0 "$p" 2>/dev/null || { rm -f "$a"; continue; }
+			busy=
+			for f in "$y"/run.*; do
+				[ -e "$f" ] || continue
+				if kill -0 "${f##*.}" 2>/dev/null; then busy=own
+				else est=$(($(stat -c %Y "$a") - $(stat -c %Y "$f"))); [ "$est" -ge 30 ] || est=30; rm -f "$f"; fi
+			done
+			if [ -z "$busy" ] && plan_late; then
+				for f in "$HOME"/gpu/.running/*; do
+					f=${f##*/}; [ "$f" != $$ ] && kill -0 "$f" 2>/dev/null && [ ! -d "$HOME/gpu/.yield/$f" ] && busy=other
+				done
+				if [ -n "$busy" ]; then plan_note "$est"
+				else w0=$(date +%s); share_park; share_take "$est" "shot $project"; paused=$((paused + $(date +%s) - w0)); fi
+			fi
+			mv "$a" "$y/run.$p" 2>/dev/null; touch "$y/run.$p"
+		done
+		sleep 0.3
+	done
+	wait "$tp" || rc=$?
+	[ -z "$cut" ] || rc=124
+	return "$rc"
+}
+if [ "${GPU_PLAN:-0}" = 1 ]; then f_slot=$f; run_yielding "$@"; else timeout -k 15 "$limit" "$@" </dev/null 8>&- 9>&- {f}>&-; fi
 rc=$?
-case $rc in 0|124|137) echo $(($(date +%s) - t0)) > ../"$project".took ;; esac
+case $rc in 0|124|137) echo $(($(date +%s) - t0 - paused)) > ../"$project".took ;; esac
 find . -newer ../"$project".stamp -name '*.png' -not -path './.godot/*' > ../"$project".files
 echo "__GPU_SHOT_RC=$rc"
 EOF

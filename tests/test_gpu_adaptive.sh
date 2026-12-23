@@ -22,7 +22,7 @@ expect "headroom admits" "admit 2.0 10.2 12 headroom" "$(GPU_FAKE_LOAD=2 ac 1 1)
 expect "cost counts" "refuse 9.5 10.2" "$(GPU_FAKE_LOAD=9.5 ac 1 1)"
 [ -e "$home/gpu/adapt.1.closed" ] && ok "a refusal closes the box" || bad "no adapt.1.closed after a refusal"
 expect "closed: under hi but over lo refuses" "refuse 9.0 9.6 12 closed" "$(GPU_FAKE_LOAD=9 ac 1 1)"
-expect "closed: under lo reopens" "admit 7.0 9.6 12 reopened" "$(GPU_FAKE_LOAD=7 ac 1 1)"
+expect "closed: under lo reopens" "admit 7.0 10.2 12 reopened" "$(GPU_FAKE_LOAD=7 ac 1 1)"
 [ -e "$home/gpu/adapt.1.closed" ] && bad "still closed after reopening" || ok "reopened clears the state"
 expect "log mode keeps its own state" "admit" "$(GPU_FAKE_LOAD=8 ac 1 log)"
 [ -e "$home/gpu/adapt.1.closed" ] && bad "log mode moved the live state" || ok "log mode left the live state alone"
@@ -89,6 +89,20 @@ expect "ph fills up to 70%" "admit 28.0 30.0" "$(ph GPU_FAKE_CPU=70 GPU_FAKE_SUI
 expect "ph stops at 15% CPU pressure" "refuse 20.0 30.0 40 psi-cpu=16%" "$(ph GPU_FAKE_CPU=50 GPU_FAKE_SUITES=40 GPU_FAKE_PSI="16 0 0")"
 printf '%s\n' 990 980 970 960 950 940 930 920 > "$home/gpu/adapt.starts"
 expect "ph: 8 starts count a core each" "refuse 28.8 30.0" "$(ph GPU_FAKE_CPU=52 GPU_FAKE_SUITES=46)"
+# 2026-12-23: ph with 10 suites waiting and no start for 95 s at 58% CPU. The charge for recent starts may refuse, but only
+# the measured CPU closes the box (and holds it to the low limit).
+phs() { env $(benv ph | head -1) HOME="$home" GPU_FAKE_THREADS=40 GPU_FAKE_NOW=1000 GPU_FAKE_LOAD=40 GPU_FAKE_SUITES=46 "$@" bash -c ". '$guard'; adapt_check \$GPU_ADAPT_COST 1"; }
+state() { [ -e "$home/gpu/adapt.1.closed" ] && echo closed || echo open; }
+rm -f "$home/gpu/adapt.1.closed"
+expect "ph: starts alone refuse" "refuse 28.8 30.0 40 starts" "$(phs GPU_FAKE_CPU=52)"
+expect "but do not close it" open "$(state)"
+printf '%s\n' 990 980 970 960 950 > "$home/gpu/adapt.starts"
+: > "$home/gpu/adapt.1.closed"
+expect "ph at 58% with 5 starts, closed before, admits" "admit 28.2 30.0 40 reopened" "$(phs GPU_FAKE_CPU=58)"
+rm -f "$home/gpu/adapt.starts"
+expect "ph at 77% closes" "refuse 30.8 30.0 40 cpu closed" "$(phs GPU_FAKE_CPU=77) $(state)"
+expect "and stays closed at 66%" "refuse 26.4 27.2 40 closed closed" "$(phs GPU_FAKE_CPU=66) $(state)"
+expect "pressure refuses without closing" "refuse 20.0 30.0 40 psi-cpu=16% open" "$(phs GPU_FAKE_CPU=50 GPU_FAKE_PSI="16 0 0") $(state)"
 rm -f "$home/gpu/adapt.starts" "$home/gpu/adapt.1.closed"
 expect "adapt_room" "8" "$(HOME=$home GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
 expect "adapt_room under pressure" "0" "$(HOME=$home GPU_FAKE_PSI="0 50 0" GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
