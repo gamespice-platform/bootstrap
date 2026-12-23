@@ -10,7 +10,8 @@ run() { # expected boxes, command...
 	local want=$1; shift
 	local got
 	got=$(cd "$proj/game-x" && GPU_REALTIME_CONF=${GPU_REALTIME_CONF:-$here/tools/realtime_suites.conf} ROOT=$proj WT_ROOT=$proj/wt bash -c '
-		eval "$(sed -n "/^unwrap() {/,/^}/p;/^offer_eligible() {/,/^}/p;/^REALTIME_SUITES=/p;/^realtime_job() {/,/^}/p;/^suite_boxes() {/,/^}/p" "$0")"
+		eval "$(sed -n "/^unwrap() {/,/^}/p;/^offer_eligible() {/,/^}/p;/^REALTIME_SUITES=/p;/^realtime_job() {/,/^}/p;/^suite_boxes() {/,/^}/p;/^box_or_fallback() {/,/^}/p;/^TOOL_ALLOW=/p;/^TOOL_DENY=/p;/^tool_job() {/,/^}/p" "$0")"
+		box_up() { [[ " ${DOWN_BOXES:-} " != *" $1 "* ]]; }
 		offer_eligible "$@" && suite_boxes || echo not-eligible' "$src" "$@")
 	if [[ $got == "$want" ]]; then echo "ok   [$want]: $*"; else echo "FAIL want [$want] got [$got]: $*"; fail=$((fail+1)); fi
 }
@@ -47,5 +48,7 @@ GPU_REALTIME_CONF=$conf run "$all" ./game.sh --no-parse test headless_lossy
 GPU_REALTIME_CONF=$proj/missing.conf run staging02 ./game.sh --no-parse test headless_feel
 GPU_SUITE_BOXES=ph run staging02 ./game.sh --no-parse test headless_lossy
 GPU_SUITE_BOXES=ph run ph ./game.sh --no-parse test headless_net
+DOWN_BOXES=staging02 run staging ./game.sh --no-parse test headless_lossy
+DOWN_BOXES=staging02 run "$all" ./game.sh --no-parse test headless_net
 run not-eligible tools/check_pinned_parse.sh headless_lossy
 [[ $fail == 0 ]] && echo "all passed" || { echo "$fail failed"; exit 1; }
