@@ -2813,7 +2813,16 @@ for n in 1 2; do
 	if flock -n "$f"; then slot=$n; break; fi
 	exec {f}>&-
 done
-[ -n "$slot" ] || { echo "BUSY both shot slots"; exit 75; }
+# shot.<n>.who, "<pid> <since> <project> <import|render>", names the slot's holder; it counts only while that pid lives.
+slot_who() { echo "$$ $(date +%s) $project $1" 2>/dev/null > "$HOME/gpu/shot.$slot.who" || true; }
+if [ -z "$slot" ]; then
+	held=
+	for n in 1 2; do
+		p= t= w= ph=; read -r p t w ph 2>/dev/null < "shot.$n.who" || true
+		[ -n "$ph" ] && kill -0 "$p" 2>/dev/null && held="$held${held:+, }$w ($ph, $(($(date +%s) - t)) s)"
+	done
+	echo "BUSY both shot slots${held:+: $held}"; exit 75
+fi
 if [ "$mode" = probe ]; then
 	# A box without xvfb-run cannot give a tool its display: every frame would be missing or
 	# black, so it is not offered the job (exit 75 sends it elsewhere or runs it locally).
@@ -2890,9 +2899,11 @@ if [ -f "$ccache" ] && { grep -q 'class": &"Dot' "$ccache" || [ -n "$(find -L ad
 	rm -f "$ccache" .godot/uid_cache.bin
 fi
 import_heal .godot/imported >/dev/null
+slot_who import
 nice -n 5 timeout 900 "$HOME/gpu/bin/godot" --headless --path . --import >/dev/null 2>&1 </dev/null 8>&- 9>&- {f}>&-
 # Import and render are two stretches: a GPU job that waits goes in between them (share_take).
 share_park; share_take "$(shot_est run)" "shot $project"
+slot_who render
 touch ../"$project".stamp
 sleep 1
 t0=$(date +%s)
@@ -2991,10 +3002,13 @@ pull_report() {
 # it) keeps refusing until somebody acts, so it is said even without verbose, once per GPU_REFUSED_NOTE_S (600) per box.
 # 2026-12-22: the laptop sat idle under 20 GB free for hours while captures queued, and no log said why.
 shot_refused() {
-	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX"
+	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX" kind=stop
+	# For shot_cmd, which runs this in a subshell: "queue" = the box is only busy and will take it later, "stop" = it needs somebody.
+	case $reply in "BUSY a GPU job"*|"BUSY planned for a GPU job"|"BUSY both shot slots"*|"BUSY "*" is already being shot here") kind=queue ;; esac
+	[[ -z ${SHOT_WHY:-} ]] || printf '%s %s\n' "$kind" "${reply#BUSY }" 2>/dev/null >"$SHOT_WHY" || true
 	[[ $reply != "BUSY a GPU job"* ]] || shot_mark
-	case $reply in
-		"BUSY a GPU job"*|"BUSY planned for a GPU job"|"BUSY both shot slots"*|"BUSY "*" is already being shot here") [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
+	case $kind in
+		queue) [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
 		*) if [[ ${GPU_OFFER_VERBOSE:-0} != 1 && -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${GPU_REFUSED_NOTE_S:-600} )); then return 0; fi
 		   printf '%s\n' "$reply" 2>/dev/null >"$f" || true ;;
 	esac
@@ -3016,13 +3030,13 @@ shot_unmark() { [[ -z ${SHOT_MARK:-} ]] || rm -f "$SHOT_MARK" 2>/dev/null || tru
 
 shot_on() {
 	local down=$1 limit=$2; shift 2
-	local reply rc= line d
+	local reply rc= line= last= d
 	trap '' PIPE
 	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
-	shot_unmark
+	shot_unmark; rm -f "${SHOT_QUEUED:-}" 2>/dev/null || true # taken: no longer queued
 	local rs=(-e "$RSH") lk lt kv lx=() relink=
 	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
 	if [[ ${GPU_SHOT_STAGE_LINKS:-1} != 0 ]]; then
@@ -3041,11 +3055,12 @@ shot_on() {
 	done
 	echo "gpu.sh: $BOX_DESC takes this frame: $project: $*" >&2
 	while IFS= read -r line; do
-		if [[ $line == __GPU_SHOT_RC=* ]]; then rc=${line#*=}; else printf '%s\n' "$line"; fi
+		if [[ $line == __GPU_SHOT_RC=* ]]; then rc=${line#*=}; else last=$line; printf '%s\n' "$line"; fi
 	done < <("${SSH[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 20 "$limit" "$@")" 2>&1)
 	# No exit code: the box refused after the probe (a lock was taken meanwhile) or the link
 	# went. Run it somewhere else rather than report a result nobody saw.
+	if [[ -z $rc && $last == "BUSY "* ]]; then shot_refused "$last"; exit 75; fi
 	[[ -n $rc ]] || { echo "gpu.sh: $BOX gave no result" >&2; exit 75; }
 	local files prc=0
 	files=$("${SSHQ[@]}" "cat ~/gpu/shot/$project.files" 2>/dev/null </dev/null)
@@ -3082,11 +3097,14 @@ llvmpipe_ok() {
 # gpu.sh shot [--route] [--stage DIR]... [--pull DIR]... [--timeout SEC] <project> <command...>
 # The command runs in the project's folder on a box, and is `tools/*.sh`, `xvfb-run ...` or
 # `godot ...`. Every new or changed *.png under the project comes back to the same path.
-# Neither box taking it (down, busy for GPU_SHOT_WAIT seconds, a person at the desktop)
+# A box that is only busy (its shot slots, a GPU job, this project's own shot) keeps the capture queued, up to GPU_SHOT_QUEUE_S
+# (3600; 0 = no limit): it says so with each box's reason, and `gpu.sh queue` counts it. It used to give up after 90 s without
+# saying why, while both boxes' slots were taken by captures that were still importing (2026-12-23).
+# Neither box taking it (that limit, or for GPU_SHOT_WAIT seconds down, out of disk, a person at the desktop)
 # is exit 75 (79 with --route, heavy's hook) unless llvmpipe_ok allows rendering here, which
 # prints one WARN line (with --route: exit 75, so heavy queues it locally).
 shot_cmd() {
-	local route=0 limit=${GPU_SHOT_TIMEOUT:-900} b rc deadline lf warn=
+	local route=0 limit=${GPU_SHOT_TIMEOUT:-900} b rc deadline lf warn= t0 qmax=${GPU_SHOT_QUEUE_S:-3600} queued=0 why= said_t=0 kind msg
 	SHOT_STAGE=() SHOT_PULL=()
 	while [[ $# -gt 0 ]]; do
 		case $1 in
@@ -3118,18 +3136,20 @@ shot_cmd() {
 		mkdir -p "${HEAVY_DIR:-/var/tmp/heavy}" "$SHOT_WAIT_DIR"
 		chmod 1777 "$SHOT_WAIT_DIR" 2>/dev/null || true
 		SHOT_MARK="$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID"
-		trap shot_unmark EXIT
-		deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
+		SHOT_QUEUED="$SHOT_WAIT_DIR/gpu-shot-queue.$BASHPID" SHOT_WHY="$SHOT_WAIT_DIR/gpu-shot-why.$BASHPID"
+		trap 'shot_unmark; rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true' EXIT
+		t0=$(date +%s); deadline=$(( t0 + ${GPU_SHOT_WAIT:-90} ))
 		while :; do
-			local answered=0 mine=0 round; round=$(date +%s)
+			local answered=0 mine=0 busy=0 round; round=$(date +%s); why=
 			for b in ${GPU_SHOT_BOXES:-staging staging02}; do
 				down=$(down_file "$b")
-				box_down "$down" && continue
+				if box_down "$down"; then why+="; $b: down"; continue; fi
 				# Two shots of one project on one box would rsync over each other's copy, so dev02 holds one lock
 				# per project and box (2026-11-08; it was one per project, which kept the second GPU idle while
 				# a project's shots queued): a second shot of the project takes the other GPU at the same time.
 				exec {lf}>>"${HEAVY_DIR:-/var/tmp/heavy}/gpu-shot.$project.$b.lock"
-				if ! flock -n "$lf"; then exec {lf}>&-; mine=1; continue; fi
+				if ! flock -n "$lf"; then exec {lf}>&-; mine=1; why+="; $b: another shot of $project"; continue; fi
+				rm -f "$SHOT_WHY" 2>/dev/null || true
 				set +e
 				( set -e; set_box "$b"; shot_on "$down" "$limit" "$@" )
 				rc=$?
@@ -3138,16 +3158,34 @@ shot_cmd() {
 				[[ $rc != 76 ]] && answered=1
 				if [[ $rc == 77 ]]; then warn="$b returned a blank frame"; answered=0; break 2; fi
 				[[ $rc == 75 || $rc == 76 ]] || exit "$rc"
+				kind= msg=; read -r kind msg 2>/dev/null <"$SHOT_WHY" || true
+				[[ -n $msg ]] || { if [[ $rc == 76 ]]; then msg="no answer"; else msg="did not take it (see above)"; fi; }
+				[[ $kind != queue ]] || busy=1
+				why+="; $b: $msg"
 			done
+			why=${why#; }
 			# No GPU job refused it in this round: what it waits for now (a slot, a person, its own shots) is not the suites'.
 			[[ ! -e $SHOT_MARK ]] || (( $(stat -c %Y "$SHOT_MARK" 2>/dev/null || echo "$round") >= round )) || shot_unmark
 			# Waiting behind this project's own shots does not count against GPU_SHOT_WAIT (it used to block on the lock).
 			(( mine == 0 )) || deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
-			[[ ( $answered == 1 || $mine == 1 ) && $(date +%s) -lt $deadline ]] || break
+			# A box that is only busy keeps it queued; one missed answer then does not end the wait either.
+			if (( busy == 1 && ( qmax == 0 || $(date +%s) - t0 < qmax ) )); then
+				deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
+			fi
+			if (( busy == 1 || mine == 1 )); then
+				[[ -e $SHOT_QUEUED ]] || printf '%s %s\n' "$t0" "$project" 2>/dev/null >"$SHOT_QUEUED" || true
+				queued=1
+				# The first time, then at most once per 5 min: the holders' seconds change every round.
+				if (( $(date +%s) - said_t >= 300 )); then
+					echo "gpu.sh: $project is queued for a GPU box ($(( $(date +%s) - t0 )) s so far): $why" >&2; said_t=$(date +%s)
+				fi
+			fi
+			[[ ( $answered == 1 || $mine == 1 || $queued == 1 ) && $(date +%s) -lt $deadline ]] || break
 			sleep $(( mine == 1 ? 5 : 10 ))
 		done
 		shot_unmark
-		warn=${warn:-no GPU box took the frame (down, busy or in use)}
+		rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true
+		warn=${warn:-no GPU box took the frame in $(( $(date +%s) - t0 )) s (${why:-no box to ask})}
 	fi
 	if [[ -n $warn ]] && ! llvmpipe_ok; then
 		echo "gpu.sh: REFUSED $project: $warn; not rendering on this VM's CPU (llvmpipe). Retry later, or set GPU_LLVMPIPE_OK=1 to render here anyway" >&2
@@ -3468,7 +3506,14 @@ case "${1:-}" in
 		echo "== $BOX_DESC"
 		"${SSHQ[@]}" 'nvidia-smi --query-gpu=name,driver_version,utilization.gpu,memory.used,memory.total --format=csv,noheader;
 			uptime;
-			if flock -n ~/gpu/.lock true 2>/dev/null; then echo "lock: free"; else echo "lock: HELD"; fi;
+			if flock -n ~/gpu/.lock true 2>/dev/null; then echo "lock: free";
+			elif flock -n -s ~/gpu/.lock true 2>/dev/null; then echo "lock: shared by suites, imports or captures (more can join)";
+			else echo "lock: HELD by an exclusive GPU job"; fi;
+			for n in 1 2; do
+				if flock -n ~/gpu/shot.$n.lock true 2>/dev/null; then echo "shot slot $n: free"; continue; fi
+				p= t= w= ph=; read -r p t w ph 2>/dev/null < ~/gpu/shot.$n.who || true
+				if [ -n "$ph" ] && kill -0 "$p" 2>/dev/null; then echo "shot slot $n: $w, $ph for $(($(date +%s) - t)) s"; else echo "shot slot $n: taken (holder not recorded)"; fi
+			done;
 			echo "disk: $(df -BG --output=avail ~/gpu | tail -1 | tr -dc 0-9)G free (a shot or suite needs 20G)";
 			for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
 				echo "$(basename "${w%.who}"): $(cat "$w")"; done;

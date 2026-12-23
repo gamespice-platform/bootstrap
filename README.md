@@ -252,6 +252,8 @@ These are for people working on the family itself.
 
 Captures (`gpu.sh shot`) come first: while one waits for a GPU box, `offer` keeps suites on the CPU boxes (ph). `GPU_SHOT_PRIORITY=0` turns that off.
 
+A capture stays queued while a box is only busy (both shot slots taken, a GPU job, another shot of the same project), up to `GPU_SHOT_QUEUE_S` (3600, 0 = no limit), and says what each box is busy with. It is refused after `GPU_SHOT_WAIT` (90 s) only when no box can take it without somebody acting (down, out of disk, a person at the desktop), or at that limit; the refusal names each box's reason. `./gpu.sh status` shows whether a box's lock is shared (suites, imports and captures run side by side) or held by an exclusive GPU job, and which project holds each shot slot, importing (CPU) or rendering.
+
 A box copy never takes another tree's file for yours: `gpu.sh` notes which tree (host and path) each copy came from and compares contents (`rsync --checksum`) when a new worktree starts from a sibling's copy or a copy is reused by a different tree. Updates from the same tree compare size and mtime to the nanosecond.
 
 Run GPU captures and `gpu.sh` as gamedev (`sudo -u gamedev ...`): the `christian` user has no `~/.ssh/gpu-laptop` key, so a capture started as christian never reaches a box, and only gamedev can see every agent's jobs.

@@ -56,12 +56,14 @@ collect() {
 	done
 }
 
-# Capture waiters: marker gpu-shot-wait.<pid> holding "<epoch> <project>", live only while the pid exists.
+# Capture waiters: marker gpu-shot-queue.<pid> (queued for any reason) or gpu-shot-wait.<pid> (a GPU job keeps it out, which also
+# holds suites back) with "<epoch> <project>", live only while the pid exists. One line per capture.
 shot_waiters() {
 	local f p t pj
-	for f in "$SHOT_WAIT_DIR"/gpu-shot-wait.*; do
+	for f in "$SHOT_WAIT_DIR"/gpu-shot-queue.* "$SHOT_WAIT_DIR"/gpu-shot-wait.*; do
 		[[ -e $f ]] || continue
 		p=${f##*.}
+		[[ $f != */gpu-shot-wait.* || ! -e $SHOT_WAIT_DIR/gpu-shot-queue.$p ]] || continue
 		[[ -d /proc/$p ]] || continue
 		read -r t pj <"$f" 2>/dev/null || continue
 		[[ $t =~ ^[0-9]+$ ]] && printf '%s\t%s\t%s\n' "$p" "$((now - t))" "$pj"
@@ -73,7 +75,7 @@ shots_running() {
 	for p in $(pgrep -u "$USER_Q" -f 'gpu.sh shot ' 2>/dev/null); do
 		pp=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)
 		case $(ps -o args= -p "$pp" 2>/dev/null) in *"gpu.sh shot "*) continue ;; esac
-		echo "$p"
+		[[ -e $SHOT_WAIT_DIR/gpu-shot-queue.$p || -e $SHOT_WAIT_DIR/gpu-shot-wait.$p ]] || echo "$p"
 	done
 }
 
@@ -94,7 +96,7 @@ case ${1:-summary} in
 		oldest=$(awk -F'\t' '$3=="wait" && $2>m {m=$2} END {print m+0}' "$jobs_file")
 		dupgroups=$(awk -F'\t' '$5 !~ /^\?\|/ {n[$5]++} END {c=0; for (k in n) if (n[k]>1) c++; print c}' "$jobs_file")
 		echo "heavy jobs: $total ($onbox running on a box or here, $waiting waiting; oldest wait ${oldest}s)"
-		echo "orphans (agent gone): $orph; identical-job groups: $dupgroups"
+		echo "no agent process above them (agent gone, or a background job of a live one): $orph; identical-job groups: $dupgroups"
 		sw=$(shot_waiters)
 		echo "captures: $(shots_running | grep -c .) running, $(printf '%s' "$sw" | grep -c .) waiting for a GPU box (oldest $(printf '%s\n' "$sw" | awk -F'\t' '$2>m {m=$2} END {print m+0}')s)"
 		if [[ $dupgroups -gt 0 ]]; then
