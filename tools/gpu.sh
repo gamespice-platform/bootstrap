@@ -2463,6 +2463,53 @@ offer_try() {
 	else offer_on "$down" "${UW_REST[0]}" "${UW_ENV[@]}" "${UW_REST[@]:1}"; fi
 }
 
+# Puts the offer order by measured room (2026-12-23: the fixed "ph first" order gave ph 2050 suites a day, staging02 66 and
+# staging 30, with both GPU boxes at 0-20% CPU and ph overloaded). Arguments: the boxes in the default order. Printed first:
+# GPU boxes that take suites now and hold this project (it ran there in the last 2 days, box_warm), most room first; and,
+# once ph is at GPU_SPREAD_CPU (50) % CPU or takes nothing, GPU boxes that would have to import it cold. Then the rest as given,
+# boxes that take nothing now last. Only the order changes: every box is still offered, and admission still decides there.
+# Left alone: a pinned job, GPU_SUITE_BOXES, tool and real-time jobs, GPU_ADAPTIVE=0, GPU_RANK=0.
+rank_boxes() {
+	if [[ ${GPU_RANK:-1} == 0 || ${ADAPT:-1} != 1 || -n ${GPU_BOX:-}${GPU_SUITE_BOXES:-} || ${UW_KIND:-} == tool || $# -lt 2 ]] || realtime_job; then
+		printf '%s\n' "$@"; return 0
+	fi
+	local b free state util c spread=1 warm=() cold=() rest=() none=()
+	for b in "$@"; do
+		read -r free _ _ state util < <(box_room "$b") || true
+		[[ ${free:-} =~ ^[0-9]+$ ]] || free=0
+		if [[ $b == ph ]]; then
+			c=${util#cpu=}; c=${c%%[%.,]*}
+			[[ $state == ok && $c =~ ^[0-9]+$ ]] && (( c < ${GPU_SPREAD_CPU:-50} )) && spread=0
+		fi
+		if [[ $state != ok || $free == 0 ]]; then none+=("$b")
+		elif [[ $b == ph ]]; then rest+=("$b")
+		elif box_warm "$b" "$project"; then warm+=("$free $b")
+		else cold+=("$free $b"); fi
+	done
+	{
+		[[ ${#warm[@]} == 0 ]] || printf '%s\n' "${warm[@]}" | sort -k1,1nr -s | cut -d' ' -f2
+		[[ $spread == 0 || ${#cold[@]} == 0 ]] || printf '%s\n' "${cold[@]}" | sort -k1,1nr -s | cut -d' ' -f2
+		[[ ${#rest[@]} == 0 ]] || printf '%s\n' "${rest[@]}"
+		[[ $spread == 1 || ${#cold[@]} == 0 ]] || printf '%s\n' "${cold[@]}" | sort -k1,1nr -s | cut -d' ' -f2
+		[[ ${#none[@]} == 0 ]] || printf '%s\n' "${none[@]}"
+	}
+}
+# box_capacity's line for a box, at most GPU_ROOM_CACHE_S (20) s old, so many waiters on this host share one login.
+box_room() {
+	local f t; f=${GPU_CACHE_DIR:-$HOME/.cache/gpu}/room.$1
+	if t=$(stat -c %Y "$f" 2>/dev/null) && (( $(date +%s) - t < ${GPU_ROOM_CACHE_S:-20} )) && [[ -s $f ]]; then cat "$f"; return 0; fi
+	mkdir -p "${f%/*}" 2>/dev/null || true
+	t=$( set_box "$1"; box_capacity )
+	{ echo "$t" >"$f.$BASHPID" && mv -f "$f.$BASHPID" "$f"; } 2>/dev/null || rm -f "$f.$BASHPID" 2>/dev/null || true
+	echo "$t"
+}
+# box_warm <box> <project>: a job of this project finished on the box in the last 2 days, so its files and import are there.
+box_warm() {
+	tail -n 6000 "${GPU_STATS_FILE:-$HOME/.fleet/gpu-stats.tsv}" 2>/dev/null |
+		awk -F'\t' -v b="$1" -v p="$2" -v since="$(date -d '-2 days' +%FT%T)" \
+			'$2 == b && $1 >= since { w = $3; sub(/~[0-9]+$/, "", w); if (w == p) hit = 1 } END { exit !hit }'
+}
+
 # A box that answered "BUSY adaptive" is full for every job (one cost), so the other waiters on this host skip the ssh for
 # GPU_BUSY_CACHE_S (5) seconds (2026-12-21: 12882 logins to ph in an hour, 9 MaxStartups drops). 0 = always ask.
 busy_file() { echo "${GPU_CACHE_DIR:-$HOME/.cache/gpu}/busy.$1"; }
@@ -3624,11 +3671,12 @@ case "${1:-}" in
 			fi
 		fi
 		offer_eligible "$@" || { [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] && echo "gpu.sh: not a suite these boxes can run" >&2; exit 75; }
-		# The build VM (ph, 12 slots) first, then the desktop (staging02), then the laptop, dev02 last.
+		# The boxes by measured room (rank_boxes), dev02 last.
 		# A real-time suite (REALTIME_SUITES above) skips ph and the laptop: staging02, then dev02.
 		JOB_ARGS=("$@")
 		rc=0; order=$(offer_boxes) || rc=$?
 		[[ $rc == 0 ]] || exit "$rc"
+		[[ -z $order ]] || order=$(rank_boxes $order)
 		# A box whose copies of this job failed GPU_COPY_FAIL_MAX times is no longer offered it.
 		blocked=0
 		order=$(for b in $order; do
