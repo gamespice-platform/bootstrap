@@ -199,7 +199,7 @@ set_box() {
 		# ph-tmc-dev (2026-11-07): a build/test VM, no GPU, 40 vCPUs, 112 GB, 320 GB disk. Suites and python jobs only (it is in
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-96} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
 		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-8} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
 		           # 2026-12-22: % of measured CPU (adapt_check), no longer of load1, so 100/85 became 90/85.
 		           hi=90 lo=85 ramp=60 ;;
@@ -1115,13 +1115,16 @@ PY
 #   limit = threads x GPU_ADAPT_HI % (85), or GPU_ADAPT_LO % (80) while closed (hysteresis: a refusal closes the box,
 #           an admission under the low mark opens it again), and no start while the GPU is >= GPU_ADAPT_GPU_MAX % (95)
 #           or VRAM used >= GPU_ADAPT_VRAM_MAX % (90; 2026-12-11, from util.tsv vram_used/vram_total)
+#   2026-12-22: a recent start counts as the measured CPU per running suite (cpu cores / suites of the same row, from 4
+#           suites on), kept between GPU_ADAPT_START_MIN (0.5) and cost: ph ran 61 suites on 28 cores, and a full core
+#           for each start of the last minute refused suites at 69% CPU.
 #   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
 # cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1.
 # It prints "<admit|refuse|static> <used> <limit> <threads> <reason>"; it returns 1 (static decides) when the box
 # cannot be sampled. <mode> (1 or log) names the hysteresis state file, so log mode never moves the live one.
 # GPU_FAKE_THREADS/LOAD/CPU/GPU/PSI ("cpu io mem")/NOW stand in for the box in tests.
 adapt_sample() {
-	local thr load cpu=- gpu=- vram=- row t c g vu vt now
+	local thr load cpu=- gpu=- vram=- ns=${GPU_FAKE_SUITES:--} row t c g vu vt n now
 	thr=${GPU_FAKE_THREADS:-$(nproc 2>/dev/null)}
 	load=${GPU_FAKE_LOAD:-$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)}
 	[[ $thr =~ ^[0-9]+$ && $thr -gt 0 && $load =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
@@ -1129,12 +1132,13 @@ adapt_sample() {
 	else
 		row=$(tail -n 1 ~/gpu/util.tsv 2>/dev/null); now=${GPU_FAKE_NOW:-$(date +%s)}
 		if [ -n "$row" ]; then
-			read -r t _ _ _ c _ _ g vu vt _ <<<"$row"
+			read -r t _ _ _ c _ _ g vu vt n _ <<<"$row"
 			[[ $t =~ ^[0-9]+$ ]] && (( now - t < 180 )) && { [[ $c =~ ^[0-9]+$ ]] && cpu=$c; [[ $g =~ ^[0-9]+$ ]] && gpu=$g
-				[[ $vu =~ ^[0-9]+$ && $vt =~ ^[0-9]+$ ]] && (( vt > 0 )) && vram=$(( 100 * vu / vt )); }
+				[[ $vu =~ ^[0-9]+$ && $vt =~ ^[0-9]+$ ]] && (( vt > 0 )) && vram=$(( 100 * vu / vt ))
+				[[ $n =~ ^[0-9]+$ ]] && ns=$n; }
 		fi
 	fi
-	echo "$thr $load $cpu $gpu $vram"
+	echo "$thr $load $cpu $gpu $vram $ns"
 }
 # adapt_psi: the first pressure over its limit ("psi-io=52%"), or nothing. A kernel without PSI limits nothing.
 adapt_psi() {
@@ -1145,18 +1149,20 @@ adapt_psi() {
 		if (m + 0 >= lm + 0) printf "psi-mem=%d%%", m; else if (i + 0 >= li + 0) printf "psi-io=%d%%", i; else if (c + 0 >= lc + 0) printf "psi-cpu=%d%%", c }'
 }
 adapt_check() { # <cost> <mode 1|log>
-	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram now recent closed=0 st v psi
+	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram ns now recent closed=0 st v psi
 	s=$(adapt_sample) || { echo "static - - - no-sample"; return 1; }
-	read -r thr load cpu gpu vram <<<"$s"
+	read -r thr load cpu gpu vram ns <<<"$s"
 	now=${GPU_FAKE_NOW:-$(date +%s)}
 	st=~/gpu/adapt.$mode.closed
 	[ -e "$st" ] && closed=1
 	recent=$(awk -v n="$now" -v r="${GPU_ADAPT_RAMP_S:-90}" '$1 > n - r' ~/gpu/adapt.starts 2>/dev/null | wc -l)
 	psi=$(adapt_psi)
-	v=$(awk -v psi="$psi" -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" \
+	v=$(awk -v psi="$psi" -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" -v ns="$ns" -v smin="${GPU_ADAPT_START_MIN:-0.5}" \
 		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-80}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" -v vmax="${GPU_ADAPT_VRAM_MAX:-90}" 'BEGIN {
 		used = (cpu != "-") ? cpu * thr / 100 : ld + 0
-		used += cost * recent; lim = thr * (closed ? lo : hi) / 100
+		start = cost + 0
+		if (cpu != "-" && ns != "-" && ns + 0 >= 4) { start = used / ns; if (start < smin + 0) start = smin + 0; if (start > cost + 0) start = cost + 0 }
+		used += start * recent; lim = thr * (closed ? lo : hi) / 100
 		if (gpu != "-" && gpu + 0 >= gmax) { printf "refuse %.1f %.1f %d gpu=%s%%", used, lim, thr, gpu; exit }
 		if (vram != "-" && vram + 0 >= vmax) { printf "refuse %.1f %.1f %d vram=%s%%", used, lim, thr, vram; exit }
 		if (psi != "") { printf "refuse %.1f %.1f %d %s", used, lim, thr, psi; exit }
@@ -1167,9 +1173,9 @@ adapt_check() { # <cost> <mode 1|log>
 }
 # adapt_room <cost>: how many more jobs the CPU headroom takes now (no state change; capacity and status use it).
 adapt_room() {
-	local s thr load cpu gpu vram
+	local s thr load cpu gpu vram ns
 	s=$(adapt_sample) || return 1
-	read -r thr load cpu gpu vram <<<"$s"
+	read -r thr load cpu gpu vram ns <<<"$s"
 	[ -z "$(adapt_psi)" ] || { echo 0; return; }
 	awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v cost="${1:-1}" -v hi="${GPU_ADAPT_HI:-85}" 'BEGIN {
 		used = (cpu != "-") ? cpu * thr / 100 : ld + 0
