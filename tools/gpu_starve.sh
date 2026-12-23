@@ -8,9 +8,14 @@
 #
 # Per box it reports CPU, RAM, GPU and VRAM % (mean of the last 10 one-minute rows of ~/gpu/util.tsv) and flags:
 #   excl-wait      an exclusive job has waited over STARVE_EXCL_S (1200)
-#   gpu-idle       one has waited over STARVE_GPU_S (600) while the GPU is under STARVE_GPU_PCT (10) %
+#   gpu-idle       one has waited over STARVE_GPU_S (600) while the GPU is under STARVE_GPU_PCT (10) % and CPU has room
+#   gpu-blocked    the GPU is idle, a GPU job waits and suites are refused for it (gate closed, or its start is planned within
+#                  STARVE_PLAN_S (300)) while CPU is under STARVE_CPU_PCT: the box does nothing for anybody
+#   excl-idle      an exclusive job holds the box with GPU under STARVE_GPU_PCT and CPU under STARVE_EXCL_CPU (30) %
+#   overload       CPU at or over STARVE_HOT_PCT (88) %, or tasks wait for a CPU over 25% of the time (suites time out)
+#   oom            a suite was killed at its memory cap in the last 20 minutes
 #   idle-capacity  STARVE_SUITES (3) or more suites wait while CPU is under STARVE_CPU_PCT (70), RAM under STARVE_RAM_PCT
-#                  (75) and nothing (reservation, exclusive job, person, pressure) keeps the box closed
+#                  (75) and nothing (exclusive job running or planned soon, person, pressure) keeps the box closed
 #                  (suites the box refuses for its copies-per-project or real-time rule do not count; the box line names them)
 #   stale-lock     a suite slot held over STARVE_LOCK_S (10800), or held by a process whose job already ended
 #   no-samples     util.tsv stopped; io = ~/gpu is not writable; down = no ssh (staging02 is usually off at weekends)
@@ -60,6 +65,8 @@ done
 flock -n .gate true 2>/dev/null || echo closed gate
 flock -n -s .lock true 2>/dev/null || echo closed exclusive
 [ "$1" = 1 ] && person_here && echo person
+[ -n "$(find plan -newermt '60 seconds ago' 2>/dev/null)" ] && echo "plan $(($(cut -d' ' -f1 plan) - now))"
+awk -F'\t' -v s="$(date -d '20 minutes ago' +%FT%T)" '$1 >= s && $3 ~ /oom_kill=[1-9]/ { n++; l = $2 " (" $3 ") " $4 } END { if (n) print "oom", n, substr(l, 1, 200) }' suite/stats.tsv 2>/dev/null
 awk '$1 == "some" { sub("avg60=", "", $3); print "psi", FILENAME, $3 }' /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory 2>/dev/null
 awk -F'\t' -v s=$((now - 300)) '$1 >= s && $4 ~ /^refuse/ { n++; l = $4 } END { if (n) print "refused", n, l }' admit.tsv 2>/dev/null
 EOS
@@ -96,13 +103,26 @@ for b in $boxes; do
 	# suites this box refuses for a rule, not for load: no sign of idle capacity
 	ruled=$(awk '$1 == "wait" && $3 != "" { print $3 }' "$tmp/$b" | sort | uniq -c | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }')
 	nruled=$(awk '$1 == "wait" && $3 != "" { n++ } END { print n + 0 }' "$tmp/$b")
+	plan=$(get plan 2)
 	use="cpu $(p "$cpu") ram $(p "$ram") gpu $(p "$gpu") vram $(p "$vram")"
-	echo "box $b: $use | $suites suites run | $en exclusive waiting (oldest $ew s), $want reserved${shut:+ | closed to suites: $shut}${ruled:+ | refused by rule: $ruled}" >> "$tmp/lines"
+	echo "box $b: $use | $suites suites run | $en exclusive waiting (oldest $ew s), $want reserved${plan:+, next starts in ~$plan s}${shut:+ | closed to suites: $shut}${ruled:+ | refused by rule: $ruled}" >> "$tmp/lines"
 	[ "$age" -gt 300 ] && hit "$b" no-samples "the newest util.tsv row is $age s old"
 	[ "$ew" -gt "${STARVE_EXCL_S:-1200}" ] && hit "$b" excl-wait "an exclusive job has waited $ew s ($use, $suites suites run)"
-	[ "$ew" -gt "${STARVE_GPU_S:-600}" ] && [ "$gpu" != - ] && [ "$gpu" -lt "${STARVE_GPU_PCT:-10}" ] && hit "$b" gpu-idle "GPU at $gpu% while an exclusive job has waited $ew s"
+	[ "$ew" -gt "${STARVE_GPU_S:-600}" ] && [ "$gpu" != - ] && [ "$gpu" -lt "${STARVE_GPU_PCT:-10}" ] && [ "${cpu/-/0}" -lt "${STARVE_CPU_PCT:-70}" ] && hit "$b" gpu-idle "GPU at $gpu% while an exclusive job has waited $ew s ($use)"
+	if [ "$gpu" != - ] && [ "$gpu" -lt "${STARVE_GPU_PCT:-10}" ] && [ "$cpu" != - ]; then
+		why=
+		[[ $shut == *gate* && $shut != *exclusive* ]] && why="the gate is closed"
+		[ -n "$plan" ] && [ "$plan" -lt "${STARVE_PLAN_S:-300}" ] && why="a start is planned in $plan s"
+		[ -n "$why" ] && [ "$en" -gt 0 ] && [ "$waiting" -gt 0 ] && [ "$cpu" -lt "${STARVE_CPU_PCT:-70}" ] &&
+			hit "$b" gpu-blocked "GPU idle, a GPU job has waited $ew s and suites are refused ($why); $use, $suites suites run"
+		[[ $shut == *exclusive* ]] && [ "$cpu" -lt "${STARVE_EXCL_CPU:-30}" ] && hit "$b" excl-idle "an exclusive job holds the box but $use"
+	fi
+	stall=$(awk '$1 == "psi" && $2 ~ /cpu/ { print int($3) }' "$tmp/$b")
+	if [ "${cpu/-/0}" -ge "${STARVE_HOT_PCT:-88}" ] || [ "${stall:-0}" -ge 25 ]; then hit "$b" overload "$use, tasks wait for a CPU ${stall:-?}% of the time, $suites suites run"; fi
+	oom=$(awk '$1 == "oom" { $1 = ""; print; exit }' "$tmp/$b")
+	[ -n "$oom" ] && hit "$b" oom "suites killed at their memory cap in 20 min:$oom"
 	psi=$(awk '$1 == "psi" { l = $2 ~ /cpu/ ? 25 : $2 ~ /io$/ ? 40 : 10; if ($3 >= l) print $2 "=" $3 }' "$tmp/$b" | head -1)
-	if [ $((waiting - nruled)) -ge "${STARVE_SUITES:-3}" ] && [ "$want" = 0 ] && [ "$en" = 0 ] && [ -z "$psi$shut" ] && [ "$cpu" != - ] &&
+	if [ $((waiting - nruled)) -ge "${STARVE_SUITES:-3}" ] && [ "${plan:-9999}" -ge 600 ] && [ -z "$psi$shut" ] && [ "$cpu" != - ] &&
 		[ "$cpu" -lt "${STARVE_CPU_PCT:-70}" ] && [ "$ram" -lt "${STARVE_RAM_PCT:-75}" ]; then
 		hit "$b" idle-capacity "$waiting suites wait but $use; refusals in 5 min: $(awk '$1 == "refused" { $1 = ""; print; f = 1 } END { if (!f) print " none" }' "$tmp/$b")"
 	fi

@@ -19,8 +19,10 @@
 #                                            also lists/removes ws/<id> and shot/<project> copies unused for GPU_CLEAN_DAYS (default 2) days, skipping
 #                                            any whose lock is held; a stage also prunes ws/shot copies unused for 2 days
 #   ./gpu.sh sync <project>                  copy godot/<project> to the laptop
-#   ./gpu.sh run  <project> [godot args...]  sync, then run Godot there on the 1660 Ti. run, exec and browser-shot take the
-#                                            lock exclusively, so they wait out every suite and shot on the box: they go to the
+#   ./gpu.sh run  <project> [godot args...]  sync, then run Godot there on the 1660 Ti. A bench, a bake or any other
+#                                            quiet run, and exec, get the box to themselves: the start is planned (GPU_PLAN) and suites
+#                                            that end before it still run. --import and --headless runs (cpu) and browser-shot (light)
+#                                            go beside the suites; GPU_RUN_CLASS=quiet|cpu|light overrides. Exclusive jobs go to the
 #                                            laptop, or to the desktop when it has the shorter wait (GPU_BOX pins one,
 #                                            GPU_EXCL_BOXES sets the order); pull then reads from the box run used
 #                                            GPU_XORG=1 run: present through a headless Xorg on the NVIDIA card (:90) instead of Xvfb; see ensure_xorg
@@ -186,6 +188,8 @@ adapt_mode() {
 	[[ -n $m ]] || read -r m _ 2>/dev/null < "${HEAVY_DIR:-/var/tmp/heavy}/gpu-adaptive"
 	case ${m:-log} in 0|off) echo 0 ;; 1|on) echo 1 ;; *) echo log ;; esac
 }
+# Planned starts for exclusive jobs (plan_excl in GUARD_FN): in adaptive mode 1, unless GPU_PLAN=0 or GPU_RESERVE=0.
+plan_on() { [[ ${GPU_PLAN:-1} != 0 && ${GPU_RESERVE:-1} != 0 && $(adapt_mode) == 1 ]]; }
 set_box() {
 	BOX=$1
 	local hi=85 lo=80 ramp=90 cost=1 smin=0.5 psicpu=25
@@ -214,7 +218,7 @@ set_box() {
 	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
 	ADAPT_COST=${GPU_ADAPT_COST:-$cost}
 	# Settings of reserve_state (GUARD_FN) for the remote shells.
-	RESERVE_ENV="GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200}"
+	RESERVE_ENV="GPU_PLAN=$(plan_on && echo 1 || echo 0) GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200}"
 	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
@@ -582,6 +586,10 @@ sync_project() {
 remote_locked() {
 	local cmd w=
 	cmd=$(printf '%q ' "$@")
+	if plan_on; then
+		ssh_waiting "GPU_FAIR_T0=${GPU_FAIR_T0:-} ${RESERVE_ENV:-} GPU_PLAN_WAIT_S=${GATE_WAIT:-0} bash -c $(printf '%q' "$GUARD_FN"$'\n''plan_excl "$@"') _ bash -lc " "$cmd"
+		return
+	fi
 	(( ${GATE_WAIT:-0} > 0 )) && w="-E 197 -w $GATE_WAIT "
 	# fair_excl (GUARD_FN) queues first, then execs the flock chain, so its ticket lives exactly as long as the job.
 	ssh_waiting "GPU_FAIR_T0=${GPU_FAIR_T0:-} ${RESERVE_ENV:-} bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_excl; exec "$@"') _ flock -o ~/gpu/.gate flock $w-o ~/gpu/.lock bash -lc " "$cmd"
@@ -611,10 +619,40 @@ ssh_waiting() {
 # exclusive holder, which needs the box to itself.
 remote_shared() {
 	local key=$1 cmd w=
+	if plan_on; then remote_beside prep "$@"; return; fi
 	shift
 	cmd=$(printf '%q ' "$@")
 	(( ${GATE_WAIT:-0} > 0 )) && w="-E 197 -w $GATE_WAIT "
 	ssh_waiting "flock $w-o ~/gpu/prep.$key.lock flock $w-s -o ~/gpu/.lock bash -lc " "$cmd"
+}
+
+# remote_beside <prep|cpu|light> <key> cmd...: run it beside the suites (plan_shared in GUARD_FN). prep and cpu use no GPU;
+# light draws frames but times nothing, and takes one of the two shot slots.
+remote_beside() {
+	local class=$1 key=$2 cmd
+	shift 2
+	cmd=$(printf '%q ' "$@")
+	ssh_waiting "${RESERVE_ENV:-} GPU_PLAN_WAIT_S=${GATE_WAIT:-0} bash -c $(printf '%q' "$GUARD_FN"$'\n''plan_shared "$@"') _ ${GPU_EST_S:-300} $(printf '%q' "$key") $class bash -lc " "$cmd"
+}
+
+# run_class <godot args>: does this run need the box to itself? quiet = yes (anything that times or measures, and anything not
+# recognised), cpu = no GPU (--import, --headless), light = draws frames but times nothing (renders, screenshots, sheets).
+# Every `run` used to be exclusive, so an import kept suites off a whole box. GPU_RUN_CLASS=quiet|cpu|light overrides.
+run_class() {
+	case ${GPU_RUN_CLASS:-} in quiet|cpu|light) echo "$GPU_RUN_CLASS"; return ;; esac
+	[[ ${GPU_RELEASE:-0} != 1 && ${GPU_XORG:-0} != 1 ]] || { echo quiet; return; }
+	local a w class=quiet
+	for a in "$@"; do [[ $a != --import ]] || { echo cpu; return; }; done
+	for w in $(printf '%s ' "$@" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' ' '); do
+		case $w in
+			perf|perfs|bench*|profile*|profiling|timing*|frametime*|hitch*|fps|latency|tick|ticks|cost|speed|measure*|budget|soak|load|stress) echo quiet; return ;;
+			render*|screenshot*|shot|shots|visual*|capture*|sheet|sheets) class=light ;;
+		esac
+	done
+	for a in "$@"; do
+		case $a in --headless) echo cpu; return ;; --write-movie|--write-movie=*) class=light ;; esac
+	done
+	echo "$class"
 }
 
 # Parse errors in `run` (2026-11-26): headless Godot with a script it cannot parse idles instead of exiting, so a bench over a
@@ -786,22 +824,31 @@ reserve_stop() {
 # GPU_GATE_YIELDS times (default 3), then it waits as long as it takes, as before. Only with
 # a choice of boxes: with GPU_BOX set or one box in GPU_EXCL_BOXES it waits at once.
 excl() {
-	local tries=${GPU_GATE_YIELDS:-3} rc boxes
+	local tries=${GPU_GATE_YIELDS:-3} rc boxes plan=0 beside=0 EXCL_SCORE=0
+	plan_on && plan=1
+	# A run that shares the box (RUN_CLASS, run_class) reserves nothing and does not wait for the suites.
+	[[ $plan == 1 && ${RUN_CLASS:-quiet} != quiet ]] && beside=1 EXCL_SCORE=2
 	read -ra boxes <<< "${GPU_EXCL_BOXES:-staging staging02}"
 	[[ -z ${GPU_BOX:-} && ${#boxes[@]} -gt 1 ]] || tries=0
 	# Line position travels with the job: a requeue (rc 197) keeps its first-request time, so it is not sent to the back.
 	local GPU_FAIR_T0=${GPU_FAIR_T0:-$(date +%s)}
 	while :; do
 		pick_box
-		reserve_start
+		(( beside )) || reserve_start
 		# Out of yields (or pinned to one box) the gate is still released every GPU_GATE_WAIT_LONG s (default 900; 0 = hold
 		# it as long as it takes): one exclusive job waiting behind two hung suites held PH's 44 slots idle for an hour
 		# (2026-12-01). A released gate is retaken after the backoff; the yield count does not go down for these.
 		if (( tries > 0 )); then GATE_WAIT=${GPU_GATE_WAIT:-300}; else GATE_WAIT=${GPU_GATE_WAIT_LONG:-900}; fi
+		# A planned wait holds no gate, so with nowhere else to go it just stays in line.
+		(( plan && tries == 0 )) && GATE_WAIT=0
 		rc=0; "$@" || rc=$?
 		GATE_WAIT=0
 		(( rc == 197 )) || { reserve_stop; return "$rc"; }
 		(( tries > 0 )) && tries=$((tries - 1))
+		if (( plan )); then
+			echo "gpu.sh: $BOX_DESC cannot start this soon; looking at the boxes again" >&2
+			sleep "${GPU_PLAN_BACKOFF:-5}"; continue
+		fi
 		echo "gpu.sh: $BOX_DESC stayed busy for ${GPU_GATE_WAIT:-300} s; letting its suites in and trying again in ${GPU_GATE_BACKOFF:-60} s" >&2
 		sleep "${GPU_GATE_BACKOFF:-60}"
 	done
@@ -818,6 +865,11 @@ box_excl_score() {
 busy=0; sc=0
 for n in $(seq 1 "$1"); do exec {f}>>"suite.$n.lock"; flock -n "$f" || busy=$((busy+1)); exec {f}>&-; done
 exec 9>>.lock; flock -n -s 9 || sc=$((sc+1000))
+# 2: a run beside the suites (excl). Only a running exclusive job keeps it out; the fewer jobs and frames here the better.
+if [ "$2" = 2 ]; then
+	for n in 1 2; do exec {f}>>"shot.$n.lock"; flock -n "$f" || sc=$((sc+10)); exec {f}>&-; done
+	echo "$((sc+busy)) $busy"; exit 0
+fi
 if ! flock -n .gate true || [ -n "$(find .waiters -maxdepth 1 -name "want.*" ! -name "want.$3" -newermt "$4 seconds ago" 2>/dev/null)" ]; then sc=$((sc+100)); fi
 # A light job (cdp, adaptive mode 1) shares the box with suites: they do not count, another light job does.
 if [ "$2" = 1 ]; then exec 8>>.gpu; flock -n 8 || sc=$((sc+1000)); echo "$sc $busy"; exit 0; fi
@@ -834,7 +886,7 @@ pick_box() {
 	local b best= bestscore= score busy bestbusy=0 first=
 	for b in ${GPU_EXCL_BOXES:-staging staging02}; do
 		set_box "$b"
-		read -r score busy < <(box_excl_score) || true
+		read -r score busy < <(box_excl_score "${EXCL_SCORE:-0}") || true
 		[[ -n ${score:-} ]] || continue
 		[[ -n $first ]] || first=$b
 		if [[ -z $bestscore ]] || (( score < bestscore )); then best=$b bestscore=$score bestbusy=$busy; fi
@@ -844,6 +896,7 @@ pick_box() {
 	[[ -n $best ]] || die "no GPU box answers (./gpu.sh status)"
 	set_box "$best"
 	if (( bestscore >= 1000 )); then echo "gpu.sh: $BOX_DESC is running an exclusive job; this one queues behind it" >&2
+	elif [[ ${EXCL_SCORE:-0} == 2 ]]; then :
 	elif (( bestscore >= 100 )); then echo "gpu.sh: $BOX_DESC has an exclusive job waiting; this one queues behind it" >&2
 	elif (( bestscore > 0 )); then echo "gpu.sh: $BOX_DESC has $bestbusy suite(s)/shot(s) running; this job starts when they end" >&2; fi
 	if [[ $best != "$first" ]]; then echo "gpu.sh: using $BOX_DESC ($first is busier)" >&2; fi
@@ -872,6 +925,15 @@ learned_need_gb() { # <the job's "$*" as written to the stats file>
 	local gb=$(( (${mb:-0} + 1023) / 1024 ))
 	(( gb < SUITE_MIN_GB )) && gb=$SUITE_MIN_GB
 	echo "$gb"
+}
+
+# learned_est_s <the job's "$*">: how long it will hold a box, for the planned start of a waiting GPU job (plan_fits): the longest
+# of its last GPU_MEM_HISTORY runs plus a tenth, and a minute for the copy and import. 300 when it has never run.
+learned_est_s() {
+	local f=${GPU_STATS_FILE:-$HOME/.fleet/gpu-stats.tsv} s=
+	[[ ! -r $f ]] || s=$(awk -F'\t' -v key="$1" -v n="${GPU_MEM_HISTORY:-8}" '$5 == key && match($4, /wall_s=[0-9]+/) { v[++c] = substr($4, RSTART + 7, RLENGTH - 7) + 0 }
+		END { for (i = (c > n ? c - n + 1 : 1); i <= c; i++) if (v[i] > m) m = v[i]; if (c) printf "%d", m * 1.1 + 60 }' "$f" 2>/dev/null)
+	echo "${s:-300}"
 }
 
 # A person at the machine: a local, active login that owns a seat (a graphical or console
@@ -969,6 +1031,112 @@ fair_excl() {
 		sleep "${GPU_FAIR_POLL_S:-5}"
 	done
 }
+# Planned start (2026-12-22, GPU_PLAN=1 from plan_on). An exclusive job used to shut the gate and then wait for every suite,
+# import and frame on the box: staging and staging02 stood at 0% GPU with no suite for the length of an 800 s import. Now it
+# shuts nothing while it waits. Every shared job leaves its expected end in ~/gpu/.running/<pid>; the exclusive job first in
+# line writes the latest of those to ~/gpu/plan, and a new shared job starts only if it is expected to be done by then
+# (plan_fits). So the box stays busy with work that fits, and gate and lock are taken together in the moment both are free.
+plan_dir() { mkdir -p "$HOME/gpu/.running" 2>/dev/null; echo "$HOME/gpu/.running"; }
+plan_note() { local n; n=$(date +%s); echo "$n $((n + $1))" 2>/dev/null > "$(plan_dir)/$$" || true; }
+plan_unnote() { rm -f "$HOME/gpu/.running/$$"; }
+# When the running shared jobs should be done. One past its estimate gets half its age again (1 to 15 min). A holder without a
+# record (a tunnel, blender) counts as 5 min.
+plan_end() {
+	local f p s e r t=0 now q; now=$(date +%s)
+	for f in "$(plan_dir)"/*; do
+		[ -e "$f" ] || continue
+		p=${f##*/}; kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
+		s= e=; read -r s e 2>/dev/null < "$f"; [ -n "$e" ] || continue
+		if [ "$e" -le "$now" ]; then
+			r=$(((now - s) / 2)); [ "$r" -ge 60 ] || r=60; [ "$r" -le 900 ] || r=900; e=$((now + r))
+		fi
+		[ "$e" -le "$t" ] || t=$e
+	done
+	[ "$t" != 0 ] || t=$((now + 300))
+	# After an exclusive job the waiting suites get five minutes before the next one.
+	q=$(($(reserve_get quiet.end) + 300))
+	if [ "$q" -gt "$t" ] && [ "$(fair_suites "$(fair_dir)")" != 0 ]; then t=$q; fi
+	echo "$t"
+}
+# plan_fits <seconds>: may a shared job of this length start? Always without a waiting exclusive job (the plan is refreshed
+# every 10 s), and up to 30 min long in the first minute after an exclusive job, so long suites get their turn too.
+plan_fits() {
+	local now
+	[ "${GPU_PLAN:-0}" = 1 ] || return 0
+	[ -n "$(find "$HOME/gpu/plan" -newermt '60 seconds ago' 2>/dev/null)" ] || return 0
+	now=$(date +%s)
+	[ $((now + $1)) -gt "$(reserve_get plan)" ] || return 0
+	[ "$1" -le 1800 ] && [ $((now - $(reserve_get quiet.end))) -lt 60 ]
+}
+# plan_excl cmd...: run it with the box to itself. Exits 197 after GPU_PLAN_WAIT_S (0 = never) when it is not first in line or
+# its start is still that far off, so excl can look at the other box.
+plan_excl() {
+	local d me t0 from now ahead seen f w q t=0 last=0 top=$BASHPID cap=${GPU_PLAN_WAIT_S:-0} par pos=0 said= rc=0
+	d=$(fair_dir); from=$(date +%s); t0=${GPU_FAIR_T0:-$from}; me=excl.$t0.$BASHPID; par=$(ps -o ppid= -p "$top")
+	find "$d" -mindepth 1 -maxdepth 1 -mmin +30 -delete 2>/dev/null
+	: > "$d/$me"
+	( i=0; while kill -0 "$top" 2>/dev/null; do [ $((i % 10)) = 0 ] && touch -c "$d/$me" 2>/dev/null; i=$((i + 1)); sleep 2; done; rm -f "$d/$me" ) </dev/null >/dev/null 2>&1 &
+	while :; do
+		now=$(date +%s)
+		# The ssh went away: nobody waits for this job any more.
+		if [ "$(ps -o ppid= -p "$top")" != "$par" ]; then rm -f "$d/$me"; [ "$pos" != 1 ] || rm -f "$HOME/gpu/plan"; exit 75; fi
+		ahead=0; seen=0
+		for f in $(fair_live_excl "$d"); do
+			if [ "$f" = "$me" ]; then seen=1; continue; fi
+			kill -0 "${f##*.}" 2>/dev/null || { rm -f "$d/$f"; continue; }
+			if [ "$seen" = 0 ] || grep -q '^running' "$d/$f" 2>/dev/null; then ahead=$((ahead + 1)); fi
+		done
+		w=$(fair_suites "$d"); pos=$((ahead + 1))
+		if [ "$ahead" = 0 ]; then
+			q=$(reserve_get quiet.end)
+			if [ "$w" = 0 ] || [ $((now - q)) -ge 45 ]; then
+				exec 9>>"$HOME/gpu/.lock" 8>>"$HOME/gpu/.gate"
+				flock -n -x 9 && flock -w 2 8 && break
+				exec 9>&- 8>&-
+			fi
+			if [ $((now - last)) -ge 10 ]; then t=$(plan_end); reserve_set plan "$t"; last=$now; fi
+			echo "pos=1 suites_waiting=$w starts_in=$((t - now))s" > "$d/$me"
+			[ "$said" = 1 ] || echo "gpu.sh: first in line on $(hostname); starts in about $((t - now)) s, suites that fit before that still run" >&2
+		else
+			echo "pos=$pos suites_waiting=$w" > "$d/$me"
+			[ "$said" = "$pos" ] || { echo "gpu.sh: exclusive queue position $pos on $(hostname)" >&2; fair_holders >&2; }
+		fi
+		said=$pos
+		if [ "$cap" -gt 0 ] && [ $((now - from)) -ge "$cap" ] && { [ "$ahead" != 0 ] || [ $((t - now)) -gt "$cap" ]; }; then
+			rm -f "$d/$me"; [ "$ahead" != 0 ] || rm -f "$HOME/gpu/plan"; exit 197
+		fi
+		sleep "${GPU_FAIR_POLL_S:-2}"
+	done
+	echo running > "$d/$me"; rm -f "$HOME/gpu/plan"
+	"$@" 8>&- 9>&- || rc=$?
+	reserve_set quiet.end "$(date +%s)"; rm -f "$d/$me"
+	exit "$rc"
+}
+# plan_shared <seconds> <key> <prep|cpu|light> cmd...: run it beside the suites. One at a time per key; light takes a shot slot.
+# It waits up to 3 min for a start that fits the plan, then goes (an exclusive job may be waiting for this very import), and
+# never holds ~/gpu/.lock while it waits for something else.
+plan_shared() {
+	local est=$1 key=$2 class=$3 n=0 k cap=${GPU_PLAN_WAIT_S:-0} avail rc=0 got=; shift 3
+	local wo=(); [ "$cap" -gt 0 ] && wo=(-w "$cap")
+	exec 7>>"$HOME/gpu/prep.$key.lock"; flock "${wo[@]}" 7 || exit 197
+	while [ "$class" = light ] && [ -z "$got" ]; do
+		for k in 1 2; do exec 6>>"$HOME/gpu/shot.$k.lock"; if flock -n 6; then got=$k; break; fi; exec 6>&-; done
+		[ -n "$got" ] && break
+		[ "$cap" = 0 ] || [ "$n" -lt "$cap" ] || exit 197
+		sleep 2; n=$((n + 2))
+	done
+	n=0
+	while :; do
+		avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+		if [ "${avail:-9}" -ge "${GPU_BESIDE_MIN_GB:-3}" ] && { [ "$n" -ge "${GPU_PLAN_PREP_S:-180}" ] || plan_fits "$est"; }; then break; fi
+		[ "$cap" = 0 ] || [ "$n" -lt "$cap" ] || exit 197
+		sleep 3; n=$((n + 3))
+	done
+	exec 9>>"$HOME/gpu/.lock"; flock "${wo[@]}" -s 9 || exit 197
+	plan_note "$est"; trap plan_unnote EXIT
+	"$@" 6>&- 7>&- 9>&- || rc=$?
+	exit "$rc"
+}
 # fair_pos: one line per live exclusive ticket (position, age, state) and the suite offers waiting.
 fair_pos() {
 	local d n i=0 now t f
@@ -977,7 +1145,11 @@ fair_pos() {
 		i=$((i + 1)); t=${f#excl.}; t=${t%%.*}
 		echo "exclusive #$i waiting $((now - t)) s ($(tr '\n' ' ' < "$d/$f"))"
 	done
-	f=$(reserve_state); [ "$f" = none ] || echo "reserved by $(reserve_live) exclusive job(s) for $((now - $(reserve_get reserve.start))) s: $f"
+	if [ "${GPU_PLAN:-0}" = 1 ]; then
+		plan_fits 86400 || echo "planned: the next exclusive job starts in ~$(($(reserve_get plan) - now)) s; suites that fit before that still start"
+		f=none
+	else f=$(reserve_state); fi
+	[ "$f" = none ] || echo "reserved by $(reserve_live) exclusive job(s) for $((now - $(reserve_get reserve.start))) s: $f"
 	n=$(fair_suites "$d")
 	echo "suite offers waiting: $n; exclusive jobs in line: $i; est. wait for a new exclusive job: ~$(( i * ${GPU_EXCL_EST_S:-600} )) s"
 }
@@ -1619,7 +1791,8 @@ disk_gb=$(df -BG --output=avail "$HOME/gpu" 2>/dev/null | tail -1 | tr -dc 0-9)
 [ -z "$disk_gb" ] || [ "$disk_gb" -ge "${GPU_MIN_DISK_GB:-20}" ] || { echo "BUSY only ${disk_gb}G disk free (gpu.sh clean --apply)"; exit 0; }
 fair_mark suite "$who"
 flock -n .gate true || { echo "BUSY a GPU job is running or waiting"; exit 0; }
-[ "${GPU_ADAPT_MODE:-0}" = 1 ] && [ "$(reserve_state suite)" = hold ] && { echo "BUSY a GPU job has reserved this box"; exit 0; }
+if [ "${GPU_PLAN:-0}" = 1 ]; then plan_fits "${GPU_EST_S:-300}" || { echo "BUSY a GPU job starts here before this suite (~${GPU_EST_S:-300} s) would end"; exit 0; }
+elif [ "${GPU_ADAPT_MODE:-0}" = 1 ] && [ "$(reserve_state suite)" = hold ]; then echo "BUSY a GPU job has reserved this box"; exit 0; fi
 exec 9>>.lock
 flock -n -s 9 || { echo "BUSY a GPU job is running"; exit 0; }
 # Adaptive admission (GUARD_FN adapt_check; GPU_ADAPT_MODE from offer_on): 0 = the static slot count alone; log = the static
@@ -1674,7 +1847,8 @@ avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 # used to count as starts for the whole ramp and closed the box. adapt.lock (fd 5) is held from the check to here.
 [ "$adapt" = 1 ] && { adapt_started; exec 5>&-; }
 printf '%s\n' "$who" > "suite.$slot.who"
-trap ': > ~/gpu/suite.'"$slot"'.who' EXIT
+trap ': > ~/gpu/suite.'"$slot"'.who; plan_unnote' EXIT
+plan_note "${GPU_EST_S:-300}"
 # game.sh's parse pass lists scripts with `git ls-files`, which leaves out untracked
 # files. The copy has no .git, so dev02 sends its list and this answers with it;
 # without it game.sh would fall back to find and parse untracked scratch scripts too.
@@ -2063,7 +2237,8 @@ if [ "$adapt" = 1 ] && [ "$state" = ok ] && cpu_room=$(adapt_room "$cost") && [ 
 fi
 exec 9>>.lock; flock -n -s 9 || state=gpu
 [ $state = ok ] && ! flock -n .gate true && state=gate
-[ $state = ok ] && [ "$adapt" = 1 ] && [ "$(reserve_state)" = hold ] && state=reserved
+if [ "${GPU_PLAN:-0}" = 1 ]; then [ $state != ok ] || plan_fits 60 || state=reserved
+elif [ $state = ok ] && [ "$adapt" = 1 ] && [ "$(reserve_state)" = hold ]; then state=reserved; fi
 [ $state = ok ] && [ "$guard" = 1 ] && person_here && state=person
 [ $state = ok ] && [ "$free" = 0 ] && state=full
 [ $state = ok ] || free=0
@@ -2307,7 +2482,7 @@ offer_on() {
 		[[ ${GPU_OFFER_VERBOSE:-0} != 1 ]] || echo "gpu.sh: $BOX said it was busy a moment ago; back to the local queue" >&2
 		exit 75
 	fi
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_EST_S=$(learned_est_s "$*") $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
@@ -2469,6 +2644,7 @@ mode=$1 project=$2 guard=$3 waits=$4 limit=$5; shift 5
 cd ~/gpu || exit 3
 if [ "$guard" = 1 ] && person_here; then exit 75; fi
 flock -n .gate true || { echo "BUSY a GPU job is waiting"; exit 75; }
+[ "$mode" != probe ] || plan_fits "${GPU_SHOT_EST_S:-180}" || { echo "BUSY planned for a GPU job"; exit 75; }
 exec 9>>.lock
 flock -s -w "$waits" 9 || { echo "BUSY a GPU job is running"; exit 75; }
 slot=
@@ -2489,6 +2665,7 @@ if [ "$mode" = probe ]; then
 	[ -e "shot/$project.stamp" ] && touch "shot/$project.stamp"
 	echo OK; exit 0
 fi
+trap plan_unnote EXIT; plan_note "${GPU_SHOT_EST_S:-180}"
 mkdir -p shot shot-shim
 exec 8>>"shot/$project.lock"
 flock -w "$waits" 8 || { echo "BUSY $project is already being shot here"; exit 75; }
@@ -2606,7 +2783,7 @@ shot_refused() {
 	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX"
 	[[ $reply != "BUSY a GPU job"* ]] || shot_mark
 	case $reply in
-		"BUSY a GPU job"*|"BUSY both shot slots"*|"BUSY "*" is already being shot here") [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
+		"BUSY a GPU job"*|"BUSY planned for a GPU job"|"BUSY both shot slots"*|"BUSY "*" is already being shot here") [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
 		*) if [[ ${GPU_OFFER_VERBOSE:-0} != 1 && -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${GPU_REFUSED_NOTE_S:-600} )); then return 0; fi
 		   printf '%s\n' "$reply" 2>/dev/null >"$f" || true ;;
 	esac
@@ -2630,7 +2807,7 @@ shot_on() {
 	local down=$1 limit=$2; shift 2
 	local reply rc= line d
 	trap '' PIPE
-	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
+	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
@@ -2654,7 +2831,7 @@ shot_on() {
 	echo "gpu.sh: $BOX_DESC takes this frame: $project: $*" >&2
 	while IFS= read -r line; do
 		if [[ $line == __GPU_SHOT_RC=* ]]; then rc=${line#*=}; else printf '%s\n' "$line"; fi
-	done < <("${SSH[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
+	done < <("${SSH[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 20 "$limit" "$@")" 2>&1)
 	# No exit code: the box refused after the probe (a lock was taken meanwhile) or the link
 	# went. Run it somewhere else rather than report a result nobody saw.
@@ -3178,14 +3355,14 @@ case "${1:-}" in
 			if [ "$state" = io ]; then echo "           disk I/O error under ~/gpu (nightly ph-sdb-io-errors-1): box is out of the pool"; continue; fi
 			"${SSHQ[@]}" 'for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||
 				{ r=$(cat "$w" 2>/dev/null) && [ -n "$r" ] && echo "           running: $r"; }; done' 2>/dev/null || true
-			"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_pos')" 2>/dev/null | sed 's/^/           queue: /' || true
+			"${SSHQ[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n''fair_pos')" 2>/dev/null | sed 's/^/           queue: /' || true
 		done
 		;;
 	fair)
 		# Queue position and wait estimate of the exclusive line (and suite offers waiting) on each box.
 		for b in ${2:-${GPU_BOX:-staging staging02}}; do
 			set_box "$b"; echo "== $BOX_DESC"
-			"${SSHQ[@]}" "bash -c $(printf '%q' "$GUARD_FN"$'\n''fair_pos')" || echo "(unreachable)"
+			"${SSHQ[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n''fair_pos')" || echo "(unreachable)"
 		done
 		;;
 	shot)
@@ -3274,7 +3451,7 @@ case "${1:-}" in
 		local imp=0
 		for a in "$@"; do [[ $a == --import ]] && imp=1; done
 		if [[ $imp == 1 && " $* " != *" --headless "* ]]; then
-			remote_locked timeout -k 15 "${GPU_TIMEOUT:-1800}" "$REMOTE_HOME/gpu/bin/godot" --headless --path "$REMOTE_HOME/$REMOTE_ROOT/$project" "$@"
+			remote_run timeout -k 15 "${GPU_TIMEOUT:-1800}" "$REMOTE_HOME/gpu/bin/godot" --headless --path "$REMOTE_HOME/$REMOTE_ROOT/$project" "$@"
 			return
 		fi
 		[[ $gl == 0 || ${GPU_XORG:-0} == 1 ]] || echo "gpu.sh: WARN gl_compatibility under Xvfb is Mesa's software GL, not the card; set GPU_XORG=1" >&2
@@ -3282,10 +3459,15 @@ case "${1:-}" in
 			run_release "$project" "${xrun[@]}" -- "${drv[@]}" -- "$@"
 			return
 		fi
-		remote_locked bash -c "$RUN_WATCH" run-watch "${GPU_PARSE_WINDOW:-120}" "$REMOTE_HOME/gpu/run.$project.log" "$RUN_ERR_RE" \
+		remote_run bash -c "$RUN_WATCH" run-watch "${GPU_PARSE_WINDOW:-120}" "$REMOTE_HOME/gpu/run.$project.log" "$RUN_ERR_RE" \
 			timeout -k 15 "${GPU_TIMEOUT:-1800}" "${xrun[@]}" \
 			"$REMOTE_HOME/gpu/bin/godot" --path "$REMOTE_HOME/$REMOTE_ROOT/$project" \
 			"${drv[@]}" "$@"
+		}
+		RUN_CLASS=$(run_class "$@")
+		# The key is the import's: a run and an import of one project share its .godot and never overlap.
+		remote_run() {
+			if plan_on && [[ $RUN_CLASS != quiet ]]; then remote_beside "$RUN_CLASS" "import.$project" "$@"; else remote_locked "$@"; fi
 		}
 		excl run_on_box "$@"
 		;;
@@ -3308,7 +3490,10 @@ case "${1:-}" in
 		url="${2:-}"; out="${3:-}"
 		[[ -n "$url" && -n "$out" ]] || die "browser-shot <url> <out.png>"
 		# --virtual-time-budget lets a page that loads for a while get there before the frame.
-		excl remote_locked bash -c "rm -rf /tmp/gpu-chrome && timeout 180 google-chrome $CHROME_COMMON $CHROME_GPU_FLAGS \
+		# A page picture times nothing: it runs beside the suites (one at a time, the profile directory is shared).
+		RUN_CLASS=light
+		browser_shot() { if plan_on; then remote_beside light browser-shot "$@"; else remote_locked "$@"; fi; }
+		excl browser_shot bash -c "rm -rf /tmp/gpu-chrome && timeout 180 google-chrome $CHROME_COMMON $CHROME_GPU_FLAGS \
 			--user-data-dir=/tmp/gpu-chrome --virtual-time-budget=${GPU_PAGE_MS:-30000} \
 			--screenshot=/tmp/gpu-browser-shot.png $(printf '%q' "$url") >/dev/null 2>&1; ls /tmp/gpu-browser-shot.png"
 		mkdir -p "$(dirname "$out")"
