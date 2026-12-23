@@ -19,7 +19,9 @@ run() {
 		sleep() { [[ -z ${KILL_AT:-} ]] || { kill -TERM $$; command sleep 5; }; [[ -s $T/seen ]] || { ls "$SHOT_WAIT_DIR"; shot_waiting && echo gated; GPU_SHOT_WAIT_DIR=$SHOT_WAIT_DIR bash "$Q" summary | grep captures; } >"$T/seen"; echo $(( $(cat "$T/clock") + $1 )) >"$T/clock"; }
 		proj_name() { echo p; }; unwrap() { :; }; set_box() { :; }; box_down() { return 1; }; down_file() { echo "$T/down"; }
 		mark_down() { :; }; llvmpipe_ok() { return 1; }; die() { echo "$*" >&2; exit 1; }
-		link_dirs() { :; }; sync_loopsafe() { ls "$SHOT_WAIT_DIR" >"$T/taken"; exit 0; }
+		link_dirs() { :; }; sync_loopsafe() { ls "$SHOT_WAIT_DIR" >"$T/taken"; [[ -n ${BOX_SAYS:-} ]] || exit 0; }
+		boxrun() { printf "%b" "$BOX_SAYS"; [[ -z ${KILL_BOX:-} ]] || { command sleep 1; kill -TERM $$; command sleep 3; }; }
+		[[ -z ${BOX_SAYS:-} ]] || { SSH=(boxrun); PULL_RS=(); SSHQ=(askbox); askbox() { [[ $1 == cat* ]] || probe; }; rsync() { :; }; }
 		GPU_SHOT_BOXES=box shot_cmd --route p godot' >/dev/null 2>"$tmp/err"
 	echo "rc $? after $(( $(cat "$tmp/clock") - 1000000 )) s"
 }
@@ -46,7 +48,13 @@ ck "one missed answer does not end the wait ($r)" '[ "$r" = "rc 0 after 20 s" ]'
 
 r=$(run "$S" KILL_AT=1)
 ck "a caller's timeout under the queue wait is not silent ($r)" '[[ $r == "rc 143 "* ]] && grep -q "STOPPED p after 0 s in the GPU queue: nothing was rendered" "$tmp/err"'
-ck "nor does it leave a queue file" '[ -z "$(ls "$tmp/w" | grep gpu-shot-queue)" ]'
+r=$(run OK BOX_SAYS='importing\n' KILL_BOX=1)
+ck "nor is one while the box still imports or waits for a slot ($r)" '[[ $r == "rc 143 "* ]] && grep -q "STOPPED p after 0 s on the GPU box, before its render started" "$tmp/err"'
+r=$(run OK BOX_SAYS='__GPU_SHOT_START\n' KILL_BOX=1)
+ck "a kill during the render itself is not called a wait ($r)" '[[ $r == "rc 143 "* ]] && ! grep -q STOPPED "$tmp/err"'
+r=$(run OK BOX_SAYS='importing\n__GPU_SHOT_RC=3\n')
+ck "a tool's own failure is not called a kill ($r)" '[[ $r == "rc 3 "* ]] && ! grep -q STOPPED "$tmp/err"'
+ck "nor does it leave a queue file" '[ -z "$(ls "$tmp/w" | grep -E "gpu-shot-(queue|taken)")" ]'
 : >"$tmp/waits"; r=$(run "$S|$S|$S|OK" HEAVY_WAIT_FILE="$tmp/waits")
 w=$(awk '$1=="B"{ if (d++==0) t=$2 } $1=="E"{ if (d>0 && --d==0) w+=$2-t } END{ print w+0, d+0 }' "$tmp/waits")
 ck "the queue does not count against a heavy job's cap, and the wait is closed when taken ($r: $w)" '[ "$w" = "30 0" ]'

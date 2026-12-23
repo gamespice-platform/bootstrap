@@ -3066,6 +3066,7 @@ exec {lane_fd}>&-
 share_park; wait_for slot_try slots_busy; rm -f "$HOME/gpu/shot.ahead/$$"
 share_take "$(shot_est run)" "shot $project"
 if [ "$guard" = 1 ] && person_here; then exit 75; fi
+echo "__GPU_SHOT_START"
 touch ../"$project".stamp
 sleep 1
 t0=$(date +%s)
@@ -3190,11 +3191,12 @@ shot_mark() {
 	printf '%s %s\n' "$t" "$project" 2>/dev/null >"$SHOT_MARK" || true
 }
 shot_cut_short() {
-	local t=
-	[[ -n ${SHOT_QUEUED:-} && -e $SHOT_QUEUED ]] || return 0
-	read -r t _ 2>/dev/null <"$SHOT_QUEUED" || t=
+	local t= f=${SHOT_QUEUED:-} where="in the GPU queue"
+	[[ -z ${SHOT_TAKEN:-} || ! -e $SHOT_TAKEN ]] || { f=$SHOT_TAKEN; where="on the GPU box, before its render started (copy, import or slot wait)"; }
+	[[ -n $f && -e $f ]] || return 0
+	read -r t _ 2>/dev/null <"$f" || t=
 	[[ $t =~ ^[0-9]+$ ]] || t=$(date +%s)
-	echo "gpu.sh: STOPPED $project after $(( $(date +%s) - t )) s in the GPU queue: nothing was rendered. Something outside ended it (a timeout around this call?); give it more time, or set GPU_SHOT_QUEUE_S below that timeout for a clean refusal (75)" >&2
+	echo "gpu.sh: STOPPED $project after $(( $(date +%s) - t )) s $where: nothing was rendered. Something outside ended it (a timeout around this call?); give it more time, or set GPU_SHOT_QUEUE_S below that timeout for a clean refusal (75)" >&2
 }
 shot_unmark() { [[ -z ${SHOT_MARK:-} ]] || rm -f "$SHOT_MARK" 2>/dev/null || true; }
 
@@ -3206,7 +3208,9 @@ shot_on() {
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
-	shot_unmark; rm -f "${SHOT_QUEUED:-}" 2>/dev/null || true # taken: no longer queued
+	# Taken: no longer queued, but not rendering either until the box says __GPU_SHOT_START (shot_cut_short).
+	[[ -z ${SHOT_TAKEN:-} ]] || date +%s 2>/dev/null >"$SHOT_TAKEN" || true
+	shot_unmark; rm -f "${SHOT_QUEUED:-}" 2>/dev/null || true
 	wait_note E
 	local rs=(-e "$RSH") lk lt kv lx=() relink=
 	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
@@ -3228,6 +3232,7 @@ shot_on() {
 	while IFS= read -r line; do
 		# Not the tool's result: no frames to copy back, no other box, no llvmpipe. The box has said why.
 		if [[ $line == __GPU_SHOT_NO_IMPORT ]]; then exit 70; fi
+		if [[ $line == __GPU_SHOT_START ]]; then rm -f "${SHOT_TAKEN:-}" 2>/dev/null || true; continue; fi
 		if [[ $line == __GPU_SHOT_RC=* ]]; then rc=${line#*=}; else last=$line; printf '%s\n' "$line"; fi
 	done < <("${SSH[@]}" "bash -c $(printf '%q' "${SHOT_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 20 "$limit" "$@")" 2>&1)
@@ -3310,9 +3315,9 @@ shot_cmd() {
 		mkdir -p "${HEAVY_DIR:-/var/tmp/heavy}" "$SHOT_WAIT_DIR"
 		chmod 1777 "$SHOT_WAIT_DIR" 2>/dev/null || true
 		SHOT_MARK="$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID"
-		SHOT_QUEUED="$SHOT_WAIT_DIR/gpu-shot-queue.$BASHPID" SHOT_WHY="$SHOT_WAIT_DIR/gpu-shot-why.$BASHPID"
-		# The queue file still there at the exit means a signal (a caller's timeout under the queue wait) ended it: say so.
-		trap 'shot_unmark; shot_cut_short; rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true' EXIT
+		SHOT_QUEUED="$SHOT_WAIT_DIR/gpu-shot-queue.$BASHPID" SHOT_WHY="$SHOT_WAIT_DIR/gpu-shot-why.$BASHPID" SHOT_TAKEN="$SHOT_WAIT_DIR/gpu-shot-taken.$BASHPID"
+		# The queue or taken file still there at the exit means a signal (a caller's timeout under the queue wait) ended it: say so.
+		trap 'shot_unmark; shot_cut_short; rm -f "$SHOT_QUEUED" "$SHOT_WHY" "$SHOT_TAKEN" 2>/dev/null || true' EXIT
 		t0=$(date +%s); deadline=$(( t0 + ${GPU_SHOT_WAIT:-90} ))
 		while :; do
 			local answered=0 mine=0 busy=0 round; round=$(date +%s); why=
@@ -3328,6 +3333,7 @@ shot_cmd() {
 				set +e
 				( set -e; set_box "$b"; shot_on "$down" "$limit" "$@" )
 				rc=$?
+				rm -f "$SHOT_TAKEN" 2>/dev/null || true
 				set -e
 				exec {lf}>&-
 				[[ $rc != 76 ]] && answered=1
