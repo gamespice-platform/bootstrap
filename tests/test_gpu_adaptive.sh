@@ -21,12 +21,20 @@ export GPU_FAKE_THREADS=12 GPU_FAKE_CPU=- GPU_FAKE_GPU=-
 expect "headroom admits" "admit 2.0 10.2 12 headroom" "$(GPU_FAKE_LOAD=2 ac 1 1)"
 expect "cost counts" "refuse 9.5 10.2" "$(GPU_FAKE_LOAD=9.5 ac 1 1)"
 [ -e "$home/gpu/adapt.1.closed" ] && ok "a refusal closes the box" || bad "no adapt.1.closed after a refusal"
-expect "closed: under hi but over lo refuses" "refuse 8.0 8.4 12 closed" "$(GPU_FAKE_LOAD=8 ac 1 1)"
-expect "closed: under lo reopens" "admit 7.0 8.4 12 reopened" "$(GPU_FAKE_LOAD=7 ac 1 1)"
+expect "closed: under hi but over lo refuses" "refuse 9.0 9.6 12 closed" "$(GPU_FAKE_LOAD=9 ac 1 1)"
+expect "closed: under lo reopens" "admit 7.0 9.6 12 reopened" "$(GPU_FAKE_LOAD=7 ac 1 1)"
 [ -e "$home/gpu/adapt.1.closed" ] && bad "still closed after reopening" || ok "reopened clears the state"
 expect "log mode keeps its own state" "admit" "$(GPU_FAKE_LOAD=8 ac 1 log)"
 [ -e "$home/gpu/adapt.1.closed" ] && bad "log mode moved the live state" || ok "log mode left the live state alone"
 expect "cpu % over load1" "refuse 9.6 10.2" "$(GPU_FAKE_LOAD=1 GPU_FAKE_CPU=80 ac 1 1)"
+rm -f "$home/gpu/adapt.1.closed"
+# 2026-12-22: measured CPU decides; load1 (which counts disk waiters) does not, and pressure is its own limit.
+expect "high load1, idle CPU admits" "admit 6.0 10.2" "$(GPU_FAKE_LOAD=14 GPU_FAKE_CPU=50 ac 1 1)"
+expect "pressure under the limits admits" "admit 6.0" "$(GPU_FAKE_PSI="20 30 5" GPU_FAKE_LOAD=1 GPU_FAKE_CPU=50 ac 1 1)"
+for p in "30 0 0:psi-cpu=30%" "0 50 0:psi-io=50%" "0 0 12:psi-mem=12%"; do
+	expect "pressure ${p#*:} stops starts" "refuse 6.0 10.2 12 ${p#*:}" "$(GPU_FAKE_PSI="${p%:*}" GPU_FAKE_LOAD=1 GPU_FAKE_CPU=50 ac 1 1)"
+	rm -f "$home/gpu/adapt.1.closed"
+done
 rm -f "$home/gpu/adapt.1.closed"
 expect "busy GPU stops starts" "refuse 1.0 10.2 12 gpu=96%" "$(GPU_FAKE_LOAD=1 GPU_FAKE_GPU=96 ac 1 1)"
 rm -f "$home/gpu/adapt.1.closed"
@@ -50,10 +58,10 @@ printf '700\tbox\t12\t1.0\t90\t31.0\t20.0\t10\t900\t8192\t3\t0\n' > "$home/gpu/u
 expect "stale util.tsv ignored" "admit 1.0 10.2" "$(GPU_FAKE_LOAD=1 ac 1 1)"
 # VRAM (2026-12-11): a fresh row with vram used >= GPU_ADAPT_VRAM_MAX % (90) of total stops starts; below it does not.
 printf '950\tbox\t12\t1.0\t5\t31.0\t20.0\t10\t7800\t8192\t3\t0\n' > "$home/gpu/util.tsv"
-expect "full VRAM stops starts" "refuse 1.0 10.2 12 vram=95%" "$(GPU_FAKE_LOAD=1 ac 1 1)"
+expect "full VRAM stops starts" "refuse 0.6 10.2 12 vram=95%" "$(GPU_FAKE_LOAD=1 ac 1 1)"
 rm -f "$home/gpu/adapt.1.closed"
 printf '950\tbox\t12\t1.0\t5\t31.0\t20.0\t10\t2200\t8192\t3\t0\n' > "$home/gpu/util.tsv"
-expect "VRAM headroom admits" "admit 1.0 10.2" "$(GPU_FAKE_LOAD=1 ac 1 1)"
+expect "VRAM headroom admits" "admit 0.6 10.2" "$(GPU_FAKE_LOAD=1 ac 1 1)"
 printf '950\tbox\t40\t1.0\t5\t110.0\t80.0\t-\t-\t-\t3\t0\n' > "$home/gpu/util.tsv"
 expect "no GPU (ph) ignores VRAM" "admit" "$(GPU_FAKE_THREADS=40 GPU_FAKE_LOAD=1 ac 1 1)"
 expect "fake VRAM" "refuse 1.0 10.2 12 vram=91%" "$(GPU_FAKE_CPU=- GPU_FAKE_VRAM=91 GPU_FAKE_LOAD=1 ac 1 1)"
@@ -61,6 +69,7 @@ rm -f "$home/gpu/adapt.1.closed"
 rm -f "$home/gpu/util.tsv"
 export GPU_FAKE_CPU=- GPU_FAKE_GPU=-
 expect "adapt_room" "8" "$(HOME=$home GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
+expect "adapt_room under pressure" "0" "$(HOME=$home GPU_FAKE_PSI="0 50 0" GPU_FAKE_LOAD=2 bash -c ". '$guard'; adapt_room 1")"
 
 # adapt_mode: GPU_ADAPTIVE wins, then $HEAVY_DIR/gpu-adaptive, default log.
 modefn=$home/mode.sh
@@ -72,10 +81,10 @@ echo 1 > "$hd/gpu-adaptive"; expect "mode file 1" "1" "$(HEAVY_DIR=$hd am)"
 expect "env kill switch beats the file" "0" "$(HEAVY_DIR=$hd GPU_ADAPTIVE=0 am)"
 echo off > "$hd/gpu-adaptive"; expect "mode file off" "0" "$(HEAVY_DIR=$hd am)"
 
-# REMOTE_SUITE up to the workspace pick, with the real GUARD_FN and stubs for the person/fair parts.
-snip=$home/snip.sh
+# REMOTE_SUITE up to the start it records, with the real GUARD_FN and stubs for the person/fair parts.
+snip=$home/snip.sh; mkdir -p "$home/gpu/suite"
 { cat "$guard"; echo 'person_here() { return 1; }; fair_mark() { :; }; fair_clear() { :; }'
-  sed -n "/^read -r -d '' REMOTE_SUITE <<'EOF'/,/^EOF\$/p" "$here/tools/gpu.sh" | sed '1d;$d' | sed '/^wsid=$/,$d'
+  sed -n "/^read -r -d '' REMOTE_SUITE <<'EOF'/,/^EOF\$/p" "$here/tools/gpu.sh" | sed '1d;$d' | sed '/> "suite.$slot.who"$/,$d'
   echo 'echo "START slot=$slot"'; } > "$snip"
 hold() { ( exec 3>>"$home/gpu/$1"; flock 3; exec sleep 300 ) & holders+=($!); sleep 0.2; }
 release() { kill "${holders[@]}" 2>/dev/null; wait "${holders[@]}" 2>/dev/null; holders=(); }
@@ -86,6 +95,9 @@ run() { # <mode> <load> : 2 static slots, ceiling 4, rt_busy 30
 hold suite.1.lock; hold suite.2.lock
 expect "mode 1: past the static count on headroom" "START slot=3" "$(run 1 1)"
 [ "$(wc -l < "$home/gpu/adapt.starts" 2>/dev/null)" = 1 ] && ok "mode 1 counts the start" || bad "mode 1 did not record the start"
+cp "$home/gpu/adapt.starts" "$home/starts.before"
+got=$(HOME=$home GPU_MIN_DISK_GB=0 GPU_FAKE_NOW=2000 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=0 bash "$snip" memproj 2 1 6 me 0 600 game 99999 4 0 1 30 true 2>&1 < /dev/null)
+[[ $got == "BUSY only"* ]] && cmp -s "$home/gpu/adapt.starts" "$home/starts.before" && ok "an offer refused for memory is no start" || bad "refused offer counted as a start: $got"
 rm -f "$home/gpu/adapt.starts"
 expect "mode 1: no headroom" "BUSY adaptive: 2 jobs run here, load refuse" "$(run 1 11)"
 rm -f "$home/gpu/adapt.1.closed"
