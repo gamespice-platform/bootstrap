@@ -200,7 +200,7 @@ set_box() {
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
 		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-96} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
-		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-8} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
+		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-16} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
 		           # 2026-12-22: % of measured CPU (adapt_check), no longer of load1, so 100/85 became 90/85.
 		           hi=90 lo=85 ramp=60 ;;
 		*) die "unknown GPU_BOX '$BOX' (staging, staging02 or ph)" ;;
@@ -885,7 +885,8 @@ read -r -d '' GUARD_FN <<'EOF' || true
 fair_dir() { local d=$HOME/gpu/.waiters; mkdir -p "$d" 2>/dev/null; echo "$d"; }
 # The offer's "since HH:MM:SS" changes on every retry and is left out; the checksum keeps commands apart past the cut.
 fair_name() { local w=${2/ since [0-9][0-9]:[0-9][0-9]:[0-9][0-9]/}; printf '%s.%s.%s' "$1" "$(printf '%s' "$w" | tr -c 'A-Za-z0-9._-' _ | cut -c1-80)" "$(printf '%s' "$w" | cksum | cut -d' ' -f1)"; }
-fair_mark() { local d; d=$(fair_dir); touch "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
+# The third argument says which rule other than load refused it (copies, realtime); gpu_starve.sh reads it.
+fair_mark() { local d; d=$(fair_dir); echo "${3:-}" 2>/dev/null > "$d/$(fair_name "$1" "$2")" || true; }
 fair_clear() { local d; d=$(fair_dir); rm -f "$d/$(fair_name "$1" "$2")" 2>/dev/null || true; }
 fair_live_excl() { find "$1" -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | sort -t. -k2,2n -k3,3n; }
 fair_suites() { find "$1" -maxdepth 1 -name 'suite.*' -newermt "${GPU_WAITER_FRESH_S:-180} seconds ago" 2>/dev/null | wc -l; }
@@ -1647,11 +1648,11 @@ exec 6>/dev/null
 if [ "$rt" = 1 ]; then
 	got=
 	for n in $(seq 1 "$rt_max"); do exec 6>>"rt.$n.lock"; if flock -n 6; then got=$n; break; fi; exec 6>/dev/null; done
-	[ -n "$got" ] || { echo "BUSY $rt_max real-time suites already run here"; exit 0; }
-	[ "$busy" -lt "$rt_busy" ] || { echo "BUSY $busy jobs run here; a real-time suite starts below $rt_busy"; exit 0; }
+	[ -n "$got" ] || { fair_mark suite "$who" realtime; echo "BUSY $rt_max real-time suites already run here"; exit 0; }
+	[ "$busy" -lt "$rt_busy" ] || { fair_mark suite "$who" realtime; echo "BUSY $busy jobs run here; a real-time suite starts below $rt_busy"; exit 0; }
 	exec 4>>.gpu; flock -n 4 || { echo "BUSY a light GPU job (Chrome) runs here; a real-time suite waits"; exit 0; }; exec 4>&-
 elif [ "$busy" -ge "$rt_busy" ]; then
-	for n in $(seq 1 "$rt_max"); do exec {g}>>"rt.$n.lock"; if ! flock -n "$g"; then exec {g}>&-; echo "BUSY a real-time suite runs here; at most $rt_busy jobs beside it"; exit 0; fi; exec {g}>&-; done
+	for n in $(seq 1 "$rt_max"); do exec {g}>>"rt.$n.lock"; if ! flock -n "$g"; then exec {g}>&-; fair_mark suite "$who" realtime; echo "BUSY a real-time suite runs here; at most $rt_busy jobs beside it"; exit 0; fi; exec {g}>&-; done
 fi
 wsid=
 for v in $(seq 1 "$variants"); do
@@ -1660,7 +1661,7 @@ for v in $(seq 1 "$variants"); do
 	if flock -n 7; then wsid=$w; break; fi
 	exec 7>&-
 done
-[ -n "$wsid" ] || { echo "BUSY $variants copies of $project are already running here"; exit 0; }
+[ -n "$wsid" ] || { fair_mark suite "$who" copies; echo "BUSY $variants copies of $project are already running here"; exit 0; }
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge $((reserve + min_gb)) ] || {
 	total=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)

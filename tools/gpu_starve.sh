@@ -11,6 +11,7 @@
 #   gpu-idle       one has waited over STARVE_GPU_S (600) while the GPU is under STARVE_GPU_PCT (10) %
 #   idle-capacity  STARVE_SUITES (3) or more suites wait while CPU is under STARVE_CPU_PCT (70), RAM under STARVE_RAM_PCT
 #                  (75) and nothing (reservation, exclusive job, person, pressure) keeps the box closed
+#                  (suites the box refuses for its copies-per-project or real-time rule do not count; the box line names them)
 #   stale-lock     a suite slot held over STARVE_LOCK_S (10800), or held by a process whose job already ended
 #   no-samples     util.tsv stopped; io = ~/gpu is not writable; down = no ssh (staging02 is usually off at weekends)
 # A condition must hold in two runs in a row before it becomes a FLAG; the first time it is a "watch" line.
@@ -43,9 +44,13 @@ now=$(date +%s)
 tail -n 10 util.tsv | awk -F'\t' -v now="$now" '$1 > now - 900 { n++; t = $1; if ($5 != "-") { c += $5; nc++ } r += ($6 - $7) / $6 * 100
 		if ($8 != "-") { g += $8; ng++ } if ($10 > 0) { v += $9 / $10 * 100; nv++ } s = $11; x = $12 }
 	END { printf "util %d %s %d %s %s %d %d\n", n ? now - t : 99999, nc ? int(c / nc) : "-", n ? r / n : 0, ng ? int(g / ng) : "-", nv ? int(v / nv) : "-", s, x }'
-find .waiters -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | awk -F. -v now="$now" '{ a = now - $2; if (a > m) m = a; n++ } END { print "excl", n + 0, m + 0 }'
+# A ticket that says "running" still waits while a suite holds .lock; once .lock is taken exclusively it is the job that runs.
+held=0; flock -n -s .lock true 2>/dev/null || held=1
+find .waiters -maxdepth 1 -name 'excl.*' -mmin -2 -printf '%f\n' 2>/dev/null | while read -r f; do
+	[ $held = 1 ] && grep -q '^running' ".waiters/$f" 2>/dev/null || echo "$f"
+done | awk -F. -v now="$now" '{ a = now - $2; if (a > m) m = a; n++ } END { print "excl", n + 0, m + 0 }'
 echo "want $(find .waiters -maxdepth 1 -name 'want.*' -mmin -3 2>/dev/null | wc -l)"
-find .waiters -maxdepth 1 -name 'suite.*' -mmin -3 -printf 'wait %f\n' 2>/dev/null
+find .waiters -maxdepth 1 -name 'suite.*' -mmin -3 -printf '%f\n' 2>/dev/null | while read -r f; do echo "wait $f $(head -c 20 ".waiters/$f" 2>/dev/null)"; done
 for f in suite.*.lock; do
 	[ -e "$f" ] || continue
 	flock -n "$f" true 2>/dev/null && continue
@@ -70,7 +75,7 @@ for b in $boxes; do
 done
 wait
 # A suite is offered to several boxes and leaves a ticket on each: count each once.
-waiting=$(cat "$tmp"/* | awk '$1 == "wait"' | sort -u | wc -l)
+waiting=$(cat "$tmp"/* | awk '$1 == "wait" { print $2 }' | sort -u | wc -l)
 : > "$tmp/new"; : > "$tmp/lines"
 hit() { # <box> <condition> <text>: FLAG when the last run saw it too
 	echo "$1 $2" >> "$tmp/new"
@@ -88,13 +93,16 @@ for b in $boxes; do
 	en=$(get excl 2) ew=$(get excl 3) want=$(get want 2)
 	p() { [ "$1" = - ] && echo - || echo "$1%"; }
 	shut=$(awk '$1 == "closed" { print $2 } $1 == "person" { print "somebody is at it" }' "$tmp/$b" | paste -sd, )
+	# suites this box refuses for a rule, not for load: no sign of idle capacity
+	ruled=$(awk '$1 == "wait" && $3 != "" { print $3 }' "$tmp/$b" | sort | uniq -c | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }')
+	nruled=$(awk '$1 == "wait" && $3 != "" { n++ } END { print n + 0 }' "$tmp/$b")
 	use="cpu $(p "$cpu") ram $(p "$ram") gpu $(p "$gpu") vram $(p "$vram")"
-	echo "box $b: $use | $suites suites run | $en exclusive waiting (oldest $ew s), $want reserved${shut:+ | closed to suites: $shut}" >> "$tmp/lines"
+	echo "box $b: $use | $suites suites run | $en exclusive waiting (oldest $ew s), $want reserved${shut:+ | closed to suites: $shut}${ruled:+ | refused by rule: $ruled}" >> "$tmp/lines"
 	[ "$age" -gt 300 ] && hit "$b" no-samples "the newest util.tsv row is $age s old"
 	[ "$ew" -gt "${STARVE_EXCL_S:-1200}" ] && hit "$b" excl-wait "an exclusive job has waited $ew s ($use, $suites suites run)"
 	[ "$ew" -gt "${STARVE_GPU_S:-600}" ] && [ "$gpu" != - ] && [ "$gpu" -lt "${STARVE_GPU_PCT:-10}" ] && hit "$b" gpu-idle "GPU at $gpu% while an exclusive job has waited $ew s"
 	psi=$(awk '$1 == "psi" { l = $2 ~ /cpu/ ? 25 : $2 ~ /io$/ ? 40 : 10; if ($3 >= l) print $2 "=" $3 }' "$tmp/$b" | head -1)
-	if [ "$waiting" -ge "${STARVE_SUITES:-3}" ] && [ "$want" = 0 ] && [ "$en" = 0 ] && [ -z "$psi$shut" ] && [ "$cpu" != - ] &&
+	if [ $((waiting - nruled)) -ge "${STARVE_SUITES:-3}" ] && [ "$want" = 0 ] && [ "$en" = 0 ] && [ -z "$psi$shut" ] && [ "$cpu" != - ] &&
 		[ "$cpu" -lt "${STARVE_CPU_PCT:-70}" ] && [ "$ram" -lt "${STARVE_RAM_PCT:-75}" ]; then
 		hit "$b" idle-capacity "$waiting suites wait but $use; refusals in 5 min: $(awk '$1 == "refused" { $1 = ""; print; f = 1 } END { if (!f) print " none" }' "$tmp/$b")"
 	fi

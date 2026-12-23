@@ -36,6 +36,8 @@ has "second run flags" '^FLAG ph idle-capacity' "$out"; has "a FLAG exits 1" 1 "
 out=$(run --show); has "--show exits 1 on a FLAG" 1 "$?"; has "--show prints it" '^FLAG ph' "$out"
 box ph-tmc-dev "util 30 45 40 - - 12 0" "excl 0 0" "want 0" "$three" "psi /proc/pressure/io 55.0"
 hasnt "pressure explains it" idle-capacity "$(twice)"
+box ph-tmc-dev "util 30 45 40 - - 12 0" "excl 0 0" "want 0" "wait suite.a copies" "wait suite.b copies" "wait suite.c"
+out=$(twice); hasnt "the copy cap explains it" 'ph idle-capacity' "$out"; has "and is named" 'refused by rule: 2 copies' "$out"
 box ph-tmc-dev "$busy" "excl 0 0" "want 0"
 for why in "closed gate" "closed exclusive" person; do
 	box staging "$calm" "excl 0 0" "want 0" "$three" "$why"; hasnt "$why explains it" idle-capacity "$(twice)"
