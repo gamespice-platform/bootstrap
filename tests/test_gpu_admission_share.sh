@@ -23,9 +23,9 @@ eval "$(fn adapt_mode)"; eval "$(fn set_box)"
 die() { echo "die $*"; exit 1; }
 SSH_OPTS=() PROBE_T=5
 marks() { ( set_box "$1"; echo "$ADAPT_ENV" | grep -o 'GPU_ADAPT_\(HI\|LO\|RAMP_S\)=[0-9]*' | cut -d= -f2 | paste -sd/ ); }
-expect "ph admits to 100%, reopens at 85%, 45 s ramp" 100/85/45 "$(marks ph)"
-expect "staging02 keeps 85/70/90" 85/70/90 "$(marks staging02)"
-expect "env still wins on ph" 90/70/45 "$(GPU_ADAPT_HI=90 GPU_ADAPT_LO=70 marks ph)"
+expect "ph admits to 90% measured CPU, reopens at 85%, 60 s ramp" 90/85/60 "$(marks ph)"
+expect "staging02 admits to 85%, reopens at 80%, 90 s ramp" 85/80/90 "$(marks staging02)"
+expect "env still wins on ph" 90/70/60 "$(GPU_ADAPT_HI=90 GPU_ADAPT_LO=70 marks ph)"
 
 eval "$(fn busy_file)"; eval "$(fn busy_mark)"; eval "$(fn busy_fresh)"
 export GPU_CACHE_DIR=$home/cache
