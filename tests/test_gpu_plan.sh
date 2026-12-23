@@ -115,6 +115,33 @@ while ! grep -qs in "$home/out" && [ $(($(date +%s) - t0)) -lt 20 ]; do sleep 0.
 expect "a stream of suites holds it for the deadline, one old suite and one short one (5+2+2 s) at most" yes "$([ $t1 -le 12 ] && echo "yes, $t1 s" || echo "$t1 s")"
 wait $ex $st
 
+# 2026-12-23, the other half: a suite held the box's lock from the offer on, 18 min of it while its tree was uploaded.
+staged=$home/staged.sh
+{ cat "$guard"; body REMOTE_SUITE | sed '/^\[ "\$go" = go \] || exit 0$/q'; echo 'share_take "$GPU_EST_S" "$who"; echo STARTED; sleep "${RUN_S:-0}"'; } > "$staged"
+# stage <upload s> <est> <run s>: an offer whose "go" comes that late, in the background; its output is in $home/staged.out
+stage() { ( sleep "$1"; echo "go none ," ) | HOME=$home GPU_EST_S=$2 RUN_S=$3 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 timeout 40 bash "$staged" proj 2 0 6 staged 0 60 suite 0 1 0 1 1 > "$home/staged.out" 2>/dev/null & sg=$!; until_ 'grep -qs OK "$home/staged.out"'; }
+reset; stage 6 300 0
+expect "a GPU job starts while a suite's tree is uploaded" ran "$(timeout 4 bash -c "HOME=$home; . '$guard'; plan_excl echo ran" 2>/dev/null)"
+expect "the staged suite keeps its workspace" "BUSY 1 copies of proj" "$(offer 10)"
+wait $sg; expect "and starts once it is staged" STARTED "$(tail -1 "$home/staged.out")"
+reset; stage 1 300 0
+( excl 0 'sleep 4; echo gpu-end' > "$home/out" ) & ex=$!
+until_ 'grep -qs running "$home"/gpu/.waiters/excl.*'; sleep 2
+expect "staged while a GPU job runs, it waits" "OK proj" "$(tail -1 "$home/staged.out")"
+expect "as a waiting suite" 1 "$(g 'fair_suites "$(fair_dir)"')"
+wait $ex $sg; expect "and goes on after it" STARTED "$(tail -1 "$home/staged.out")"
+expect "leaving no mark or record" "0 0" "$(g 'fair_suites "$(fair_dir)"') $(ls "$home/gpu/.running" | wc -l)"
+# Parked longer than GPU_PLAN_MAX_S, a suite too long for the plan takes the turn after the next GPU job.
+reset; export GPU_PLAN_MAX_S=3; stage 0 5000 0; wait $sg
+stage 1 5000 0; mkdir -p "$home/gpu/.running"; exec 5>>"$home/gpu/.lock"; flock -s 5; old_job 60 100 50; line 60; sleep 5
+expect "a long suite does not pass a late GPU job" "OK proj" "$(tail -1 "$home/staged.out")"
+kill $op; exec 5>&-; wait $ex $sg
+expect "but is not shut out either" "gpu-ran STARTED" "$(cat "$home/out") $(tail -1 "$home/staged.out")"
+unset GPU_PLAN_MAX_S
+reset; export GPU_PLAN=0; stage 3 300 0
+expect "GPU_PLAN=0 holds the lock throughout, as before" held "$(flock -n -x "$home/gpu/.lock" echo free || echo held)"
+wait $sg; export GPU_PLAN=1
+
 # Beside runs: one per key, two frames at once.
 reset
 shared 60 import.a cpu "sleep 3" & until_ '[ -n "$(ls "$home/gpu/.running" 2>/dev/null)" ]'

@@ -39,7 +39,7 @@ step() {
 	local wsid=$1 project=$2; shift 2
 	( cd "$h/gpu/ws/$wsid/$project" && env HOME="$h" kind=game wsid="$wsid" project="$project" ws="$h/gpu/ws/$wsid" sibs=, \
 		GODOT="$h/gpu/bin/godot" GPU_IMPORT_SLOTS=2 "$@" timeout 30 bash -c '
-		in_slice() { "$@"; }; import_heal() { echo 0; }; import_missing() { echo 0; }; f=200
+		who=me; share_take() { echo take >> "$HOME/godot.locks"; }; share_park() { echo park >> "$HOME/godot.locks"; }; in_slice() { echo godot >> "$HOME/godot.locks"; "$@"; }; import_heal() { echo 0; }; import_missing() { echo 0; }; f=200
 		. "$HOME/step.sh"; echo "rc=0"' 2>&1 ) || echo "rc=$?"
 }
 calls() { [ -f "$h/godot.calls" ] && wc -l < "$h/godot.calls" || echo 0; }
@@ -51,6 +51,9 @@ out=$(step p p)
 
 out=$(step p p)
 [[ $(calls) == 1 && $out == *"already the import of this tree"* && $out == *rc=0* ]] && ok "same workspace, same tree: import skipped" || bad "skip: calls=$(calls) $out"
+
+[[ $(paste -sd' ' "$h/godot.locks") == "take godot park" ]] &&
+	ok "the box's lock is held for the godot import alone, and not for a skipped one" || bad "lock order: $(paste -sd' ' "$h/godot.locks")"
 
 mkws 'p~2' p one
 out=$(step 'p~2' p)

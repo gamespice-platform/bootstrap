@@ -1176,6 +1176,28 @@ plan_shared() {
 	"$@" 6>&- 7>&- 9>&- || rc=$?
 	exit "$rc"
 }
+# share_park / share_take <seconds> <who>: a suite's side of the same rule. It gives the box's lock up while dev02 stages its tree,
+# while it waits for an import lock, and between import and run, and takes it for one process with a time limit at a time. It
+# used to hold it from the offer on: a suite whose upload took 18 min kept a benchmark waiting past its deadline (staging02,
+# 2026-12-23). It keeps its slot and workspace. Parked, it waits for a start that fits the plan (marked as a waiting suite, so
+# it gets the suites' turn); after GPU_PLAN_MAX_S it takes that turn whatever its length. GPU_PLAN=0: held throughout.
+share_park() { [ "${GPU_PLAN:-0}" = 1 ] || return 0; exec 9>&-; plan_unnote; }
+share_take() {
+	[ "${GPU_PLAN:-0}" = 1 ] || return 0
+	local t0 now said=; t0=$(date +%s)
+	while :; do
+		now=$(date +%s)
+		if flock -n "$HOME/gpu/.gate" true && { plan_fits "$1" || { [ $((now - t0)) -ge "${GPU_PLAN_MAX_S:-900}" ] && plan_turn 0 0; }; }; then
+			exec 9>>"$HOME/gpu/.lock"
+			if flock -n -s 9; then plan_note "$1"; fair_clear suite "$2"; break; fi
+			exec 9>&-
+		fi
+		fair_mark suite "$2"
+		[ -n "$said" ] || echo "gpu.sh: staged on $(hostname); waiting for a GPU job there before the next ~$1 s" >&2
+		said=1; sleep "${GPU_FAIR_POLL_S:-3}"
+	done
+	[ -z "$said" ] || echo "gpu.sh: goes on after $(($(date +%s) - t0)) s" >&2
+}
 # fair_pos: one line per live exclusive ticket (position, age, state) and the suite offers waiting.
 fair_pos() {
 	local d n i=0 now t f
@@ -1886,7 +1908,7 @@ avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 # used to count as starts for the whole ramp and closed the box. adapt.lock (fd 5) is held from the check to here.
 [ "$adapt" = 1 ] && { adapt_started; exec 5>&-; }
 printf '%s\n' "$who" > "suite.$slot.who"
-trap ': > ~/gpu/suite.'"$slot"'.who; plan_unnote' EXIT
+trap ': > ~/gpu/suite.'"$slot"'.who; plan_unnote; fair_clear suite "$who"' EXIT
 plan_note "${GPU_EST_S:-300}"
 # game.sh's parse pass lists scripts with `git ls-files`, which leaves out untracked
 # files. The copy has no .git, so dev02 sends its list and this answers with it;
@@ -1899,6 +1921,8 @@ SHIM
 chmod +x suite/.shim/git
 fair_clear suite "$who"
 [ "$adapt" = log ] && { adapt_log admit "$(adapt_check "$cost" log)" "$busy" "$project"; adapt_started; }
+# The box's lock is free again while dev02 stages the tree; share_take gets it back for the import and for the run.
+share_park
 echo "OK $wsid"
 read -r go mode sibs || exit 0
 [ "$go" = go ] || exit 0
@@ -2167,16 +2191,21 @@ if [ -n "$isd" ]; then
 	n=$(import_heal .godot/imported)
 	echo "gpu.sh: linked $(( $(find .godot/imported -maxdepth 1 -type f | wc -l) - before )) import outputs into $wsid from ${isd#$HOME/gpu/ws/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
 fi
-while :; do
-	itry=$((itry + 1))
+# One godot import under the box's lock; between two of them a waiting GPU job gets its start.
+import_once() {
+	share_take "${GPU_IMPORT_EST_S:-300}" "$who"
 	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
 	irc=$?
+	share_park
+}
+while :; do
+	itry=$((itry + 1))
+	import_once
 	# A stale class cache (a script gained a class_name or a member since the last run here) reads as
 	# "Could not resolve external class member"; one import over a cleared cache fixes it, so retry once.
 	if grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog"; then
 		rm -f .godot/global_script_class_cache.cfg .godot/uid_cache.bin
-		in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
-		irc=$?
+		import_once
 	fi
 	grep -qE 'SCRIPT ERROR|Parse error|Could not resolve' "$ilog" && break
 	n=$(import_heal .godot/imported)
@@ -2216,6 +2245,7 @@ if [ "$kind" = godot ]; then set -- "$GODOT" "$@"; elif [ "$kind" = tool ]; then
 # The job runs under a small bash in the same scope that reports the scope's peak memory and CPU time
 # when it ends (the numbers SUITE_SLOTS/SUITE_MAX_GB are tuned from): a "__GPU_STATS" line for dev02 and
 # a row in ~/gpu/suite/stats.tsv here. timeout's TERM is passed on to the job.
+share_take "${GPU_EST_S:-300}" "$who"
 t0=$(date +%s)
 in_slice nice -n 5 timeout "$limit" bash -c '
 	cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
@@ -2566,7 +2596,7 @@ offer_on() {
 		[[ ${GPU_OFFER_VERBOSE:-0} != 1 ]] || echo "gpu.sh: $BOX said it was busy a moment ago; back to the local queue" >&2
 		exit 75
 	fi
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_EST_S=$(learned_est_s "$*") $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_EST_S=$(learned_est_s "$*") GPU_IMPORT_EST_S=${GPU_IMPORT_EST_S:-300} $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
