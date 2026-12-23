@@ -57,4 +57,5 @@ out=$(run); rc=$?; hasnt "a healthy run clears the flags" FLAG "$out"; has "and 
 run --show >/dev/null; has "--show exits 0 when healthy" 0 "$?"
 touch -d '30 minutes ago' "$t/state/starve.state"; has "a stale state is a FLAG" 'FLAG detector: the state is 30' "$(run --show)"
 has "--hours averages per box" '^ph .*cpu [0-9]*% ram' "$(run --hours 1)"
+has "the desktop rule is still in gpu.sh" 'person_here() {' "$(sed -n '/^person_here() {/,/^}/p' "$here/tools/gpu.sh")"
 [[ $fail == 0 ]] && echo "all passed" || { echo "$fail failed"; exit 1; }

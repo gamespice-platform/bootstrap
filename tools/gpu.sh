@@ -2593,6 +2593,7 @@ pull_report() {
 # 2026-12-22: the laptop sat idle under 20 GB free for hours while captures queued, and no log said why.
 shot_refused() {
 	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX"
+	[[ $reply != "BUSY a GPU job"* ]] || shot_mark
 	case $reply in
 		"BUSY a GPU job"*|"BUSY both shot slots"*|"BUSY "*" is already being shot here") [[ ${GPU_OFFER_VERBOSE:-0} == 1 ]] || return 0 ;;
 		*) if [[ ${GPU_OFFER_VERBOSE:-0} != 1 && -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${GPU_REFUSED_NOTE_S:-600} )); then return 0; fi
@@ -2600,6 +2601,19 @@ shot_refused() {
 	esac
 	echo "gpu.sh: $BOX refuses the frame: $reply" >&2
 }
+
+# The waiter marker (shot_waiting): held only while a GPU job keeps this capture out, the one refusal suites help cause.
+# It used to stand from the start of the capture to its end, so a capture that was copying its tree (30 min at 2 MB/s) or
+# rendering counted as waiting and kept every suite off both GPU boxes (2026-12-22: staging02 at 45% cpu, 18 suites queued).
+SHOT_MARK=
+shot_mark() {
+	local t=
+	[[ -n ${SHOT_MARK:-} ]] || return 0
+	read -r t _ 2>/dev/null <"$SHOT_MARK" || t=
+	[[ $t =~ ^[0-9]+$ ]] || t=$(date +%s)
+	printf '%s %s\n' "$t" "$project" 2>/dev/null >"$SHOT_MARK" || true
+}
+shot_unmark() { [[ -z ${SHOT_MARK:-} ]] || rm -f "$SHOT_MARK" 2>/dev/null || true; }
 
 shot_on() {
 	local down=$1 limit=$2; shift 2
@@ -2609,6 +2623,7 @@ shot_on() {
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
+	shot_unmark
 	local rs=(-e "$RSH") lk lt kv lx=() relink=
 	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
 	if [[ ${GPU_SHOT_STAGE_LINKS:-1} != 0 ]]; then
@@ -2703,11 +2718,11 @@ shot_cmd() {
 	if [[ "${GPU_OFFLOAD:-1}" != 0 ]]; then
 		mkdir -p "${HEAVY_DIR:-/var/tmp/heavy}" "$SHOT_WAIT_DIR"
 		chmod 1777 "$SHOT_WAIT_DIR" 2>/dev/null || true
-		printf '%s %s\n' "$(date +%s)" "$project" >"$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null || true
-		trap 'rm -f "$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null' EXIT
+		SHOT_MARK="$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID"
+		trap shot_unmark EXIT
 		deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
 		while :; do
-			local answered=0 mine=0
+			local answered=0 mine=0 round; round=$(date +%s)
 			for b in ${GPU_SHOT_BOXES:-staging staging02}; do
 				down=$(down_file "$b")
 				box_down "$down" && continue
@@ -2725,12 +2740,14 @@ shot_cmd() {
 				if [[ $rc == 77 ]]; then warn="$b returned a blank frame"; answered=0; break 2; fi
 				[[ $rc == 75 || $rc == 76 ]] || exit "$rc"
 			done
+			# No GPU job refused it in this round: what it waits for now (a slot, a person, its own shots) is not the suites'.
+			[[ ! -e $SHOT_MARK ]] || (( $(stat -c %Y "$SHOT_MARK" 2>/dev/null || echo "$round") >= round )) || shot_unmark
 			# Waiting behind this project's own shots does not count against GPU_SHOT_WAIT (it used to block on the lock).
 			(( mine == 0 )) || deadline=$(( $(date +%s) + ${GPU_SHOT_WAIT:-90} ))
 			[[ ( $answered == 1 || $mine == 1 ) && $(date +%s) -lt $deadline ]] || break
 			sleep $(( mine == 1 ? 5 : 10 ))
 		done
-		rm -f "$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID" 2>/dev/null
+		shot_unmark
 		warn=${warn:-no GPU box took the frame (down, busy or in use)}
 	fi
 	if [[ -n $warn ]] && ! llvmpipe_ok; then

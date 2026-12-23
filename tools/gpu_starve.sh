@@ -54,16 +54,19 @@ for f in suite.*.lock; do
 done
 flock -n .gate true 2>/dev/null || echo closed gate
 flock -n -s .lock true 2>/dev/null || echo closed exclusive
-if [ -n "$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}' | while read -r s; do loginctl show-session "$s" -p Remote -p Seat -p Active 2>/dev/null | tr '\n' ' ' | grep -q 'Remote=no.*Seat=seat\|Seat=seat.*Remote=no' && loginctl show-session "$s" -p Active | grep -q yes && echo p; done)" ]; then echo person; fi
+[ "$1" = 1 ] && person_here && echo person
 awk '$1 == "some" { sub("avg60=", "", $3); print "psi", FILENAME, $3 }' /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory 2>/dev/null
 awk -F'\t' -v s=$((now - 300)) '$1 >= s && $4 ~ /^refuse/ { n++; l = $4 } END { if (n) print "refused", n, l }' admit.tsv 2>/dev/null
 EOS
 
+# The scheduler's own rule for a person at the desktop, and the boxes it applies it to (DESKTOP_GUARD in gpu.sh set_box).
+person=$(sed -n '/^person_here() {/,/^}/p' "$(dirname "$(readlink -f "$0")")/gpu.sh")
+guarded=" ${STARVE_DESKTOPS:-staging02} "
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 boxes=${GPU_SUITE_BOXES:-ph staging02 staging}
 for b in $boxes; do
-	h=$b; [ "$b" = ph ] && h=ph-tmc-dev
-	timeout 45 ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=10 "gamedev@$h.deacon.internal" "bash -c $(printf '%q' "$REMOTE")" > "$tmp/$b" 2>/dev/null </dev/null || echo down >> "$tmp/$b" &
+	h=$b; [ "$b" = ph ] && h=ph-tmc-dev; g=0; [[ $guarded == *" $b "* ]] && g=1
+	timeout 45 ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=10 "gamedev@$h.deacon.internal" "bash -c $(printf '%q' "$person"$'\n'"$REMOTE") _ $g" > "$tmp/$b" 2>/dev/null </dev/null || echo down >> "$tmp/$b" &
 done
 wait
 # A suite is offered to several boxes and leaves a ticket on each: count each once.
