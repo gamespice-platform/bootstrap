@@ -220,6 +220,8 @@ set_box() {
 	# Settings of reserve_state (GUARD_FN) for the remote shells.
 	RESERVE_ENV="GPU_PLAN=$(plan_on && echo 1 || echo 0) GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200} GPU_PLAN_MAX_S=${GPU_PLAN_MAX_S:-900} GPU_PLAN_TURN_S=${GPU_PLAN_TURN_S:-300}"
 	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
+	# A capture's two remote shells: the suites' admission settings, plus the import lane's (lane_try in REMOTE_SHOT).
+	SHOT_ENV="GPU_SHOT_IMPORT_SLOTS=${GPU_SHOT_IMPORT_SLOTS:-3} GPU_SHOT_IMPORT_GB=${GPU_SHOT_IMPORT_GB:-3} GPU_SHOT_IMPORT_COST=${GPU_SHOT_IMPORT_COST:-2} GPU_SHOT_AHEAD=${GPU_SHOT_AHEAD:-2} GPU_SHOT_RESERVE_GB=$SUITE_RESERVE_GB GPU_SHOT_IMPORT_S=${GPU_SHOT_IMPORT_S:-900} GPU_SHOT_IMPORT_TRIES=${GPU_SHOT_IMPORT_TRIES:-3} GPU_MIN_DISK_GB=${GPU_MIN_DISK_GB:-20} $ADAPT_ENV"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
 	SSHQ=(timeout -k 5 "$PROBE_T" "${SSH[@]}")
 }
@@ -1370,6 +1372,42 @@ for e in os.scandir(d):
 print(gone)
 PY
 }
+# import_missing <project dir>: how many outputs the tree's *.import files name (dest_files) do not exist, for sources
+# that exist and imported valid; dirs with a .gdignore and hidden dirs (".stores", ".godot") are skipped, as Godot's
+# scanner never imports them. Lists the first few on stderr.
+import_missing() {
+	command -v python3 >/dev/null || { echo 0; return 0; }
+	python3 -I - "$1" <<'PY'
+import os, re, sys
+root = os.path.abspath(sys.argv[1])
+dest = re.compile(r'^dest_files=\[(.*)\]\s*$', re.M)
+miss = []
+for d, dirs, files in os.walk(root, followlinks=True):
+	if ".gdignore" in files:
+		dirs[:] = []
+		continue
+	dirs[:] = [x for x in dirs if not x.startswith(".")]
+	for f in files:
+		if not f.endswith(".import") or not os.path.exists(os.path.join(d, f[:-7])):
+			continue
+		try:
+			t = open(os.path.join(d, f), encoding="utf-8", errors="replace").read()
+		except OSError:
+			continue
+		if re.search(r'^valid=false', t, re.M):
+			continue
+		m = dest.search(t)
+		if not m:
+			continue
+		for p in re.findall(r'"res://([^"]+)"', m.group(1)):
+			if not os.path.exists(os.path.join(root, p)):
+				miss.append(os.path.relpath(os.path.join(d, f[:-7]), root))
+				break
+for p in miss[:5]:
+	print("gpu.sh: not imported: " + p, file=sys.stderr)
+print(len(miss))
+PY
+}
 # Adaptive admission (2026-12-10, nightly gpu-adaptive-admission-1). A suite is ~0.3-1.1 cores and ~1.1 GB, so a
 # fixed slot count left staging02 at 0/8 free with load 1.6 on 12 threads. adapt_check decides from live headroom:
 #   used  = cpu_pct x threads / 100 (load1 only without a fresh sample) + cost x starts in the last GPU_ADAPT_RAMP_S (90 s:
@@ -2012,42 +2050,6 @@ fi
 systemctl --user set-property --runtime gpu-suites.slice MemoryMax="${cap}M" 2>/dev/null
 # in_slice <command...>: runs it in its own scope in that slice, capped at max_gb, without swap.
 in_slice() { systemd-run --user --scope --quiet --collect --slice=gpu-suites.slice -p MemoryMax="${max_gb}G" -p MemorySwapMax=0 -- "$@"; }
-# import_missing <project dir>: how many outputs the tree's *.import files name (dest_files) do not exist, for sources
-# that exist and imported valid; dirs with a .gdignore and hidden dirs (".stores", ".godot") are skipped, as Godot's
-# scanner never imports them. Lists the first few on stderr.
-import_missing() {
-	command -v python3 >/dev/null || { echo 0; return 0; }
-	python3 -I - "$1" <<'PY'
-import os, re, sys
-root = os.path.abspath(sys.argv[1])
-dest = re.compile(r'^dest_files=\[(.*)\]\s*$', re.M)
-miss = []
-for d, dirs, files in os.walk(root, followlinks=True):
-	if ".gdignore" in files:
-		dirs[:] = []
-		continue
-	dirs[:] = [x for x in dirs if not x.startswith(".")]
-	for f in files:
-		if not f.endswith(".import") or not os.path.exists(os.path.join(d, f[:-7])):
-			continue
-		try:
-			t = open(os.path.join(d, f), encoding="utf-8", errors="replace").read()
-		except OSError:
-			continue
-		if re.search(r'^valid=false', t, re.M):
-			continue
-		m = dest.search(t)
-		if not m:
-			continue
-		for p in re.findall(r'"res://([^"]+)"', m.group(1)):
-			if not os.path.exists(os.path.join(root, p)):
-				miss.append(os.path.relpath(os.path.join(d, f[:-7]), root))
-				break
-for p in miss[:5]:
-	print("gpu.sh: not imported: " + p, file=sys.stderr)
-print(len(miss))
-PY
-}
 # The class cache stays here between runs; a stale one reads as "Identifier not declared".
 if [ "$kind" != tool ]; then
 ilog=$HOME/gpu/suite/$wsid.import.log
@@ -2780,7 +2782,8 @@ offer_on() {
 # Runs on a box, as one ssh session: `probe` answers OK or BUSY, `run` takes the locks and
 # runs the tool. Shots take ~/gpu/.lock SHARED (a suite does too, so a shot is not stuck
 # behind a 90-minute suite; a bake or frame timing, which holds it exclusive, still keeps
-# them out) and one of two shot slots. The tool sees `godot` and `xvfb-run` through shims
+# them out). The import runs in its own lane (lane_try); only the render takes one of the two
+# shot slots. The tool sees `godot` and `xvfb-run` through shims
 # that add --rendering-method forward_plus --rendering-driver vulkan --gpu-index <the NVIDIA
 # card, found by name, not assumed to be 0>; a tool that asks for gl_compatibility
 # (RENDERER=gl_compatibility, what the browser shell draws) or runs --headless is passed
@@ -2791,13 +2794,14 @@ mode=$1 project=$2 guard=$3 waits=$4 limit=$5; shift 5
 cd ~/gpu || exit 3
 if [ "$guard" = 1 ] && person_here; then exit 75; fi
 flock -n .gate true || { echo "BUSY a GPU job is waiting"; exit 75; }
-# shot_est <all|run>: seconds this capture will hold the box: its last render here (180 when unknown), and before it the import, about
+# shot_est <all|import|run>: seconds this capture will hold the box: its last render here (180 when unknown), and before it the import, about
 # 10 min for a copy that has none yet. Every capture used to count as 180 s, so one with a 15 min first import took the suites'
 # five-minute turn and kept a benchmark past its deadline waiting (staging02, 2026-12-23). GPU_SHOT_EST_S sets it by hand.
 shot_est() {
 	local r=
 	[ -z "${GPU_SHOT_EST_S:-}" ] || { echo "$GPU_SHOT_EST_S"; return; }
 	read -r r 2>/dev/null < "$HOME/gpu/shot/$project.took"; case $r in ''|*[!0-9]*) r=180 ;; esac
+	[ "$1" != import ] || r=0
 	if [ "$1" = run ]; then :
 	elif [ -n "$(ls -A "$HOME/gpu/shot/$project/.godot/imported" 2>/dev/null | head -1)" ]; then r=$((r + 60))
 	else r=$((r + ${GPU_SHOT_IMPORT_EST_S:-600})); fi
@@ -2807,23 +2811,70 @@ shot_est() {
 { [ "$mode" != probe ] && ! plan_late; } || plan_fits "$(shot_est all)" || { echo "BUSY planned for a GPU job"; exit 75; }
 exec 9>>.lock
 flock -s -w "$waits" 9 || { echo "BUSY a GPU job is running"; exit 75; }
-slot=
-for n in 1 2; do
-	exec {f}>>"shot.$n.lock"
-	if flock -n "$f"; then slot=$n; break; fi
-	exec {f}>&-
-done
-# shot.<n>.who, "<pid> <since> <project> <import|render>", names the slot's holder; it counts only while that pid lives.
-slot_who() { echo "$$ $(date +%s) $project $1" 2>/dev/null > "$HOME/gpu/shot.$slot.who" || true; }
-if [ -z "$slot" ]; then
-	held=
+g=$HOME/gpu
+# slot_try: takes a free render slot (fd $f, number $slot). shot.<n>.who, "<pid> <since> <project> render", names its holder.
+slot_try() {
+	local n
+	slot=
 	for n in 1 2; do
-		p= t= w= ph=; read -r p t w ph 2>/dev/null < "shot.$n.who" || true
+		exec {f}>>"$g/shot.$n.lock"
+		if flock -n "$f"; then slot=$n; [ "$mode" = probe ] || echo "$$ $(date +%s) $project render" 2>/dev/null > "$g/shot.$n.who"; return 0; fi
+		exec {f}>&-
+	done
+	return 1
+}
+# who_live <file>...: "<project> (<phase>, N s), ..." for the holders whose process still lives.
+who_live() {
+	local x p t w ph held=
+	for x in "$@"; do
+		p= t= w= ph=; read -r p t w ph 2>/dev/null < "$x" || true
 		[ -n "$ph" ] && kill -0 "$p" 2>/dev/null && held="$held${held:+, }$w ($ph, $(($(date +%s) - t)) s)"
 	done
-	echo "BUSY both shot slots${held:+: $held}"; exit 75
-fi
+	echo "${held:+: $held}"
+}
+slots_busy() { echo "both shot slots$(who_live "$g/shot.1.who" "$g/shot.2.who")"; }
+cold() { [ -z "$(ls -A "$g/shot/$project/.godot/imported" 2>/dev/null | head -1)" ]; }
+# lane_try: takes a place in the import lane (fd $lane_fd, number $lane), or says why not in $lane_why. An import is CPU work;
+# it used to hold a render slot, so two of them left the GPU idle with renders queued (2026-12-23). It needs a free place
+# (GPU_SHOT_IMPORT_SLOTS, 0 = no cap), disk, RAM above the box's reserve, and CPU headroom as a suite does.
+lane_try() {
+	local max=${GPU_SHOT_IMPORT_SLOTS:-3} n held=0 young=0 free= now gate p t avail need disk v
+	lane= lane_why=; now=$(date +%s)
+	exec {gate}>>"$g/shotimport.gate"
+	flock -w 10 "$gate" || { exec {gate}>&-; lane_why="its lane is locked"; return 1; }
+	[ "$max" -gt 0 ] || max=64
+	for n in $(seq 1 "$max"); do
+		if flock -n "$g/shotimport.$n.lock" true; then free=${free:-$n}; continue; fi
+		held=$((held + 1)); p= t=; read -r p t _ 2>/dev/null < "$g/shotimport.$n.who" || true
+		[ "$((now - ${t:-0}))" -ge "${GPU_ADAPT_RAMP_S:-90}" ] || young=$((young + 1))
+	done
+	disk=$(df -BG --output=avail "$g" 2>/dev/null | tail -1 | tr -dc 0-9)
+	avail=${GPU_FAKE_AVAIL_GB:-$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)}
+	need=$((${GPU_SHOT_RESERVE_GB:-4} + ${GPU_SHOT_IMPORT_GB:-3} * (1 + young)))
+	# A first import (minutes) leaves the last place to short ones.
+	if [ -z "$free" ] || { [ "$max" -gt 1 ] && [ "$held" -ge $((max - 1)) ] && cold; }; then lane_why="$held of $max taken$(who_live "$g"/shotimport.*.who)"
+	elif [ -n "$disk" ] && [ "$disk" -lt "${GPU_MIN_DISK_GB:-20}" ]; then lane_why="only ${disk}G disk free"
+	elif [ "${avail:-99}" -lt "$need" ]; then lane_why="${avail}G RAM free, needs ${need}G"
+	elif [ "$held" -gt 0 ] && [ "${GPU_ADAPT_MODE:-0}" = 1 ]; then
+		# Only beside another import, or a box full of suites would never let a capture in. A busy GPU is no reason here.
+		v=$(GPU_ADAPT_GPU_MAX=101 GPU_ADAPT_VRAM_MAX=101 adapt_check "${GPU_SHOT_IMPORT_COST:-2}" import) || true
+		case $v in refuse*) lane_why="no CPU headroom (${v#refuse })" ;; esac
+	fi
+	if [ -z "$lane_why" ]; then
+		exec {lane_fd}>>"$g/shotimport.$free.lock"
+		if flock -n "$lane_fd"; then
+			lane=$free
+			[ "$mode" = probe ] || { echo "$$ $now $project import" > "$g/shotimport.$lane.who"; adapt_started; }
+		else exec {lane_fd}>&-; lane_why="just taken"; fi
+	fi
+	exec {gate}>&-
+	[ -n "$lane" ]
+}
+# shot.ahead/<pid>: a capture here that has no render slot yet (it imports, or waits for one).
+ahead() { local x n=0; for x in "$g"/shot.ahead/*; do [ -e "$x" ] || continue; if kill -0 "${x##*/}" 2>/dev/null; then n=$((n + 1)); else rm -f "$x"; fi; done; echo "$n"; }
 if [ "$mode" = probe ]; then
+	# With both render slots taken, up to GPU_SHOT_AHEAD (2) captures still come in and import, so the next render is ready.
+	slot_try || [ "$(ahead)" -lt "${GPU_SHOT_AHEAD:-2}" ] || { echo "BUSY $(slots_busy)"; exit 75; }
 	# A box without xvfb-run cannot give a tool its display: every frame would be missing or
 	# black, so it is not offered the job (exit 75 sends it elsewhere or runs it locally).
 	command -v xvfb-run >/dev/null && command -v Xvfb >/dev/null || { echo "BUSY no xvfb-run/Xvfb installed (sudo apt install xvfb)"; exit 75; }
@@ -2831,10 +2882,24 @@ if [ "$mode" = probe ]; then
 	command -v ffmpeg >/dev/null || { echo "BUSY no ffmpeg installed (sudo apt install ffmpeg)"; exit 75; }
 	disk_gb=$(df -BG --output=avail "$HOME/gpu" 2>/dev/null | tail -1 | tr -dc 0-9)
 	[ -z "$disk_gb" ] || [ "$disk_gb" -ge "${GPU_MIN_DISK_GB:-20}" ] || { echo "BUSY only ${disk_gb}G disk free (gpu.sh clean --apply)"; exit 75; }
+	lane_try || { echo "BUSY import lane: $lane_why"; exit 75; }
 	[ -e "shot/$project.stamp" ] && touch "shot/$project.stamp"
 	echo OK; exit 0
 fi
-trap plan_unnote EXIT; plan_note "$(shot_est all)"
+# wait_for <try> <why>: waits for a lane place or a render slot with the box's lock given up, at most GPU_PLAN_MAX_S (without
+# planned starts the lock stays held, so only <waits>); then the capture goes back to dev02's queue. Ends when its ssh is gone.
+wait_for() {
+	local w0 max=$waits; w0=$(date +%s)
+	[ "${GPU_PLAN:-0}" != 1 ] || { max=${GPU_PLAN_MAX_S:-900}; [ "$max" -gt 0 ] || max=900; }
+	until "$1"; do
+		[ $(($(date +%s) - w0)) -lt "$max" ] || { echo "BUSY $("$2")"; exit 75; }
+		[ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$PPID" ] || exit 75
+		sleep 2
+	done
+}
+lane_busy() { echo "import lane: $lane_why"; }
+mkdir -p shot.ahead; : > "shot.ahead/$$"
+trap 'plan_unnote; rm -f "$HOME/gpu/shot.ahead/$$"' EXIT; plan_note "$(shot_est import)"
 mkdir -p shot shot-shim
 exec 8>>"shot/$project.lock"
 flock -w "$waits" 8 || { echo "BUSY $project is already being shot here"; exit 75; }
@@ -2898,12 +2963,109 @@ ccache=.godot/global_script_class_cache.cfg
 if [ -f "$ccache" ] && { grep -q 'class": &"Dot' "$ccache" || [ -n "$(find -L addons -name '*.gd' -newer "$ccache" -print -quit 2>/dev/null)" ]; }; then
 	rm -f "$ccache" .godot/uid_cache.bin
 fi
+# import_seed: links the outputs this copy lacks from other copies of the same game here (config/name), complete ones first.
+# Only where importer, uid and [params] agree; Godot then checks each source against the linked .md5 and imports what differs.
+import_seed() {
+	command -v python3 >/dev/null || return 0
+	python3 -I - "$HOME/gpu" <<'PY'
+import glob, os, re, sys
+me, gpu = os.getcwd(), sys.argv[1]
+def read(p):
+	try:
+		return open(p, encoding="utf-8", errors="replace").read()
+	except OSError:
+		return ""
+def name(d):
+	m = re.search(r'^config/name=(.*)$', read(d + "/project.godot"), re.M)
+	return m and m.group(1)
+def dests(t):
+	m = re.search(r'^dest_files=\[(.*)\]\s*$', t, re.M)
+	return re.findall(r'"res://(\.godot/imported/[^"/]+)"', m.group(1)) if m else []
+def same(t):
+	return re.findall(r'^(?:importer|uid)=.*$', t, re.M), t.partition("[params]")[2].strip()
+mine = name(me)
+if not mine:
+	sys.exit()
+donors = []
+for pat in ("ws/*/*", "shot/*", "godot/*"):
+	for d in glob.glob(gpu + "/" + pat):
+		g = d + "/.godot/"
+		if os.path.realpath(d) == os.path.realpath(me) or not os.path.isdir(g + "imported") or os.path.exists(g + ".gpu-import-incomplete") or name(d) != mine:
+			continue
+		whole = os.path.exists(g + (".gpu-shot-imported" if pat == "shot/*" else "global_script_class_cache.cfg"))
+		donors.append((not whole, -os.path.getmtime(g + "imported"), d))
+want = []
+for d, dirs, files in os.walk(".", followlinks=True):
+	if ".gdignore" in files:
+		dirs[:] = []
+		continue
+	dirs[:] = [x for x in dirs if not x.startswith(".")]
+	for f in files:
+		if f.endswith(".import"):
+			p = os.path.join(d, f)
+			t = read(p)
+			out = dests(t)
+			if out and not all(map(os.path.exists, out)):
+				want.append((p, t))
+os.makedirs(".godot/imported", exist_ok=True)
+for _, _, d in sorted(donors)[:4]:
+	n, left = 0, []
+	for p, t in want:
+		o = read(os.path.join(d, p))
+		out = dests(o)
+		# An import of a linked folder can name its outputs differently: the donor's .import comes along, but only into this copy.
+		own = os.path.realpath(p).startswith(os.path.realpath(me) + os.sep)
+		# Godot writes the .md5 last, so an asset without one may still be half written there.
+		md5 = {re.sub(r"(-[0-9a-f]{32})\..*$", r"\1.md5", x) for x in out}
+		if not out or same(o) != same(t) or (o != t and not own) or not all(os.path.exists(os.path.join(d, x)) for x in set(out) | md5):
+			left.append((p, t))
+			continue
+		try:
+			for x in set(out) | md5:
+				if os.path.exists(x):
+					os.unlink(x)
+				os.link(os.path.join(d, x), x)
+			if o != t:
+				with open(p + ".gpu", "w", encoding="utf-8") as f:
+					f.write(o)
+				os.replace(p + ".gpu", p)
+			n += 1
+		except OSError:
+			left.append((p, t))
+	if n:
+		print("gpu.sh: seeded %d of %d missing imports from %s" % (n, len(want), os.path.relpath(d, gpu)), file=sys.stderr)
+	want = left
+	if not want:
+		break
+PY
+}
+# The import: seeded, then repeated until Godot exits 0 with every output there. It was one 900 s try with nothing checked, so a
+# cold Fatal Contact copy (~22k files) was cut off and the capture rendered without its assets (2026-12-23).
+istamp=.godot/.gpu-shot-imported ilog=$PWD/.godot/.gpu-import.log itry=0 miss=
+mkdir -p .godot; rm -f "$istamp"
 import_heal .godot/imported >/dev/null
-slot_who import
-nice -n 5 timeout 900 "$HOME/gpu/bin/godot" --headless --path . --import >/dev/null 2>&1 </dev/null 8>&- 9>&- {f}>&-
-# Import and render are two stretches: a GPU job that waits goes in between them (share_take).
-share_park; share_take "$(shot_est run)" "shot $project"
-slot_who render
+if ! lane_try; then share_park; wait_for lane_try lane_busy; share_take "$(shot_est import)" "shot $project"; fi
+import_seed
+while :; do
+	itry=$((itry + 1)) last=$miss
+	nice -n 5 timeout "${GPU_SHOT_IMPORT_S:-900}" "$HOME/gpu/bin/godot" --headless --path . --import >"$ilog" 2>&1 </dev/null 8>&- 9>&- {lane_fd}>&-
+	irc=$? cut=$(import_heal .godot/imported) miss=$(import_missing . 2>"$ilog.missing")
+	if [ "$irc" = 0 ] && [ "${cut:-0}" = 0 ] && [ "${miss:-0}" = 0 ]; then : > "$istamp"; break; fi
+	echo "gpu.sh: import of $project on $(hostname) incomplete after try $itry (rc=$irc, $miss outputs missing, $cut cut short)" >&2
+	# Another try helps one that ran out of time or got further, not an asset that never imports.
+	if [ "$itry" -ge "${GPU_SHOT_IMPORT_TRIES:-3}" ] || { [ "$irc" != 124 ] && [ "$miss" = "$last" ]; }; then
+		cat "$ilog.missing" >&2; grep -E 'ERROR|Parse error' "$ilog" | head -5 >&2
+		echo "gpu.sh: ERROR the import of $project on $(hostname) is incomplete, so nothing was rendered; what is done stays there and the next capture resumes it (log: ~/gpu/shot/$project/.godot/.gpu-import.log)"
+		echo "__GPU_SHOT_NO_IMPORT"; exit 0
+	fi
+	[ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$PPID" ] || exit 75
+	share_park; share_take "$(shot_est import)" "shot $project"
+done
+exec {lane_fd}>&-
+# Import and render are two stretches: a GPU job that waits goes in between them (share_take), and so does the wait for a slot.
+share_park; wait_for slot_try slots_busy; rm -f "$HOME/gpu/shot.ahead/$$"
+share_take "$(shot_est run)" "shot $project"
+if [ "$guard" = 1 ] && person_here; then exit 75; fi
 touch ../"$project".stamp
 sleep 1
 t0=$(date +%s)
@@ -3004,7 +3166,8 @@ pull_report() {
 shot_refused() {
 	local reply=$1 f="${SHOT_WAIT_DIR:-/var/tmp/gpu-shot-wait}/gpu-refused.$BOX" kind=stop
 	# For shot_cmd, which runs this in a subshell: "queue" = the box is only busy and will take it later, "stop" = it needs somebody.
-	case $reply in "BUSY a GPU job"*|"BUSY planned for a GPU job"|"BUSY both shot slots"*|"BUSY "*" is already being shot here") kind=queue ;; esac
+	case $reply in "BUSY a GPU job"*|"BUSY planned for a GPU job"|"BUSY both shot slots"*|"BUSY import lane"*|"BUSY "*" is already being shot here") kind=queue ;; esac
+	[[ $reply != "BUSY import lane: only "*" disk free" ]] || kind=stop
 	[[ -z ${SHOT_WHY:-} ]] || printf '%s %s\n' "$kind" "${reply#BUSY }" 2>/dev/null >"$SHOT_WHY" || true
 	[[ $reply != "BUSY a GPU job"* ]] || shot_mark
 	case $kind in
@@ -3026,17 +3189,25 @@ shot_mark() {
 	[[ $t =~ ^[0-9]+$ ]] || t=$(date +%s)
 	printf '%s %s\n' "$t" "$project" 2>/dev/null >"$SHOT_MARK" || true
 }
+shot_cut_short() {
+	local t=
+	[[ -n ${SHOT_QUEUED:-} && -e $SHOT_QUEUED ]] || return 0
+	read -r t _ 2>/dev/null <"$SHOT_QUEUED" || t=
+	[[ $t =~ ^[0-9]+$ ]] || t=$(date +%s)
+	echo "gpu.sh: STOPPED $project after $(( $(date +%s) - t )) s in the GPU queue: nothing was rendered. Something outside ended it (a timeout around this call?); give it more time, or set GPU_SHOT_QUEUE_S below that timeout for a clean refusal (75)" >&2
+}
 shot_unmark() { [[ -z ${SHOT_MARK:-} ]] || rm -f "$SHOT_MARK" 2>/dev/null || true; }
 
 shot_on() {
 	local down=$1 limit=$2; shift 2
 	local reply rc= line= last= d
 	trap '' PIPE
-	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
+	reply=$("${SSHQ[@]}" "bash -c $(printf '%q' "${SHOT_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ probe $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 5 "$limit")" 2>/dev/null | tail -1) || true
 	if [[ -z $reply ]]; then mark_down "$down" >/dev/null; exit 76; else rm -f "$down"; fi
 	[[ $reply == OK ]] || { shot_refused "$reply"; exit 75; }
 	shot_unmark; rm -f "${SHOT_QUEUED:-}" 2>/dev/null || true # taken: no longer queued
+	wait_note E
 	local rs=(-e "$RSH") lk lt kv lx=() relink=
 	# Linked map folders go once per box into ~/gpu/sib and are linked into the copy, not copied with it (link_dirs).
 	if [[ ${GPU_SHOT_STAGE_LINKS:-1} != 0 ]]; then
@@ -3055,8 +3226,10 @@ shot_on() {
 	done
 	echo "gpu.sh: $BOX_DESC takes this frame: $project: $*" >&2
 	while IFS= read -r line; do
+		# Not the tool's result: no frames to copy back, no other box, no llvmpipe. The box has said why.
+		if [[ $line == __GPU_SHOT_NO_IMPORT ]]; then exit 70; fi
 		if [[ $line == __GPU_SHOT_RC=* ]]; then rc=${line#*=}; else last=$line; printf '%s\n' "$line"; fi
-	done < <("${SSH[@]}" "bash -c $(printf '%q' "${RESERVE_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
+	done < <("${SSH[@]}" "bash -c $(printf '%q' "${SHOT_ENV:-}"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SHOT") _ run $(printf '%q ' \
 		"$project" "$DESKTOP_GUARD" 20 "$limit" "$@")" 2>&1)
 	# No exit code: the box refused after the probe (a lock was taken meanwhile) or the link
 	# went. Run it somewhere else rather than report a result nobody saw.
@@ -3097,9 +3270,10 @@ llvmpipe_ok() {
 # gpu.sh shot [--route] [--stage DIR]... [--pull DIR]... [--timeout SEC] <project> <command...>
 # The command runs in the project's folder on a box, and is `tools/*.sh`, `xvfb-run ...` or
 # `godot ...`. Every new or changed *.png under the project comes back to the same path.
-# A box that is only busy (its shot slots, a GPU job, this project's own shot) keeps the capture queued, up to GPU_SHOT_QUEUE_S
+# A box that is only busy (its shot slots, its import lane, a GPU job, this project's own shot) keeps the capture queued, up to GPU_SHOT_QUEUE_S
 # (3600; 0 = no limit): it says so with each box's reason, and `gpu.sh queue` counts it. It used to give up after 90 s without
 # saying why, while both boxes' slots were taken by captures that were still importing (2026-12-23).
+# An import that stays incomplete after its tries (GPU_SHOT_IMPORT_TRIES of GPU_SHOT_IMPORT_S seconds) is exit 70, nothing rendered.
 # Neither box taking it (that limit, or for GPU_SHOT_WAIT seconds down, out of disk, a person at the desktop)
 # is exit 75 (79 with --route, heavy's hook) unless llvmpipe_ok allows rendering here, which
 # prints one WARN line (with --route: exit 75, so heavy queues it locally).
@@ -3137,7 +3311,8 @@ shot_cmd() {
 		chmod 1777 "$SHOT_WAIT_DIR" 2>/dev/null || true
 		SHOT_MARK="$SHOT_WAIT_DIR/gpu-shot-wait.$BASHPID"
 		SHOT_QUEUED="$SHOT_WAIT_DIR/gpu-shot-queue.$BASHPID" SHOT_WHY="$SHOT_WAIT_DIR/gpu-shot-why.$BASHPID"
-		trap 'shot_unmark; rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true' EXIT
+		# The queue file still there at the exit means a signal (a caller's timeout under the queue wait) ended it: say so.
+		trap 'shot_unmark; shot_cut_short; rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true' EXIT
 		t0=$(date +%s); deadline=$(( t0 + ${GPU_SHOT_WAIT:-90} ))
 		while :; do
 			local answered=0 mine=0 busy=0 round; round=$(date +%s); why=
@@ -3181,8 +3356,11 @@ shot_cmd() {
 				fi
 			fi
 			[[ ( $answered == 1 || $mine == 1 || $queued == 1 ) && $(date +%s) -lt $deadline ]] || break
+			# Inside a heavy job the queue is not the job's own time; the next round's probe counts as waiting too.
+			wait_note E; wait_note B
 			sleep $(( mine == 1 ? 5 : 10 ))
 		done
+		wait_note E
 		shot_unmark
 		rm -f "$SHOT_QUEUED" "$SHOT_WHY" 2>/dev/null || true
 		warn=${warn:-no GPU box took the frame in $(( $(date +%s) - t0 )) s (${why:-no box to ask})}
@@ -3513,6 +3691,11 @@ case "${1:-}" in
 				if flock -n ~/gpu/shot.$n.lock true 2>/dev/null; then echo "shot slot $n: free"; continue; fi
 				p= t= w= ph=; read -r p t w ph 2>/dev/null < ~/gpu/shot.$n.who || true
 				if [ -n "$ph" ] && kill -0 "$p" 2>/dev/null; then echo "shot slot $n: $w, $ph for $(($(date +%s) - t)) s"; else echo "shot slot $n: taken (holder not recorded)"; fi
+			done
+			for x in ~/gpu/shotimport.*.lock; do
+				[ -e "$x" ] && ! flock -n "$x" true 2>/dev/null || continue
+				p= t= w= ph=; read -r p t w ph 2>/dev/null < "${x%.lock}.who" || true
+				echo "import lane: ${w:-?}, for $(($(date +%s) - ${t:-0})) s"
 			done;
 			echo "disk: $(df -BG --output=avail ~/gpu | tail -1 | tr -dc 0-9)G free (a shot or suite needs 20G)";
 			for w in ~/gpu/suite.*.who; do [ -e "$w" ] || continue; flock -n "${w%.who}.lock" true 2>/dev/null ||

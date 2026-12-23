@@ -6,7 +6,7 @@ src=$(cd "$(dirname "$0")/.." && pwd)/tools/gpu.sh
 fail=0
 ck() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=$((fail+1)); fi; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-fns=$(sed -n '/^shot_refused() {$/,/^}$/p;/^shot_mark() {$/,/^}$/p;/^shot_on() {$/,/^}$/p;/^shot_waiting() {$/,/^}$/p;/^shot_cmd() {$/,/^}$/p' "$src"; grep '^shot_unmark()' "$src")
+fns=$(sed -n '/^shot_refused() {$/,/^}$/p;/^shot_mark() {$/,/^}$/p;/^shot_on() {$/,/^}$/p;/^shot_waiting() {$/,/^}$/p;/^shot_cut_short() {$/,/^}$/p;/^shot_cmd() {$/,/^}$/p' "$src"; grep '^shot_unmark()\|^wait_note()' "$src")
 # run <reply the box gives each round, |-separated> <what to print at the first step after each probe>
 run() {
 	rm -rf "$tmp/w"; mkdir -p "$tmp/w" "$tmp/h" "$tmp/p"; : >"$tmp/p/project.godot"; : >"$tmp/seen"; echo 0 >"$tmp/n"

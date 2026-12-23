@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd); src=$root/tools/gpu.sh
 fail=0
 ck() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=$((fail+1)); fi; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-fns=$(sed -n '/^shot_refused() {$/,/^}$/p;/^shot_mark() {$/,/^}$/p;/^shot_on() {$/,/^}$/p;/^shot_waiting() {$/,/^}$/p;/^shot_cmd() {$/,/^}$/p' "$src"; grep '^shot_unmark()' "$src")
+fns=$(sed -n '/^shot_refused() {$/,/^}$/p;/^shot_mark() {$/,/^}$/p;/^shot_on() {$/,/^}$/p;/^shot_waiting() {$/,/^}$/p;/^shot_cmd() {$/,/^}$/p;/^shot_cut_short() {$/,/^}$/p' "$src"; grep -E '^(shot_unmark|wait_note)\(\)' "$src")
 # run <replies, |-separated; the last repeats; "-" = no answer> [VAR=value...]: a clock that only `sleep` moves. Prints rc and the
 # seconds waited; the messages are in $tmp/err, the queue seen at each wait in $tmp/seen.
 run() {
@@ -16,7 +16,7 @@ run() {
 		BOX=box BOX_DESC=box DESKTOP_GUARD=0 GUARD_FN= REMOTE_SHOT= HOST=h RSH=ssh SSHQ=(probe) SSH=(true) ROOT=$T SHOT_DIR=$T/p UW_ENV=() UW_REST=(godot)
 		probe() { local n k r; n=$(( $(cat "$T/n") + 1 )); echo $n >"$T/n"; k=$(tr -dc "|" <<<"$REPLIES" | wc -c); (( n <= k + 1 )) || n=$((k + 1)); r=$(cut -d"|" -f$n <<<"$REPLIES"); [[ $r == - ]] || echo "$r"; }
 		date() { if [[ $* == +%s ]]; then cat "$T/clock"; else command date "$@"; fi; }
-		sleep() { [[ -s $T/seen ]] || { ls "$SHOT_WAIT_DIR"; shot_waiting && echo gated; GPU_SHOT_WAIT_DIR=$SHOT_WAIT_DIR bash "$Q" summary | grep captures; } >"$T/seen"; echo $(( $(cat "$T/clock") + $1 )) >"$T/clock"; }
+		sleep() { [[ -z ${KILL_AT:-} ]] || { kill -TERM $$; command sleep 5; }; [[ -s $T/seen ]] || { ls "$SHOT_WAIT_DIR"; shot_waiting && echo gated; GPU_SHOT_WAIT_DIR=$SHOT_WAIT_DIR bash "$Q" summary | grep captures; } >"$T/seen"; echo $(( $(cat "$T/clock") + $1 )) >"$T/clock"; }
 		proj_name() { echo p; }; unwrap() { :; }; set_box() { :; }; box_down() { return 1; }; down_file() { echo "$T/down"; }
 		mark_down() { :; }; llvmpipe_ok() { return 1; }; die() { echo "$*" >&2; exit 1; }
 		link_dirs() { :; }; sync_loopsafe() { ls "$SHOT_WAIT_DIR" >"$T/taken"; exit 0; }
@@ -44,10 +44,19 @@ ck "a box that never answers is given up at once ($r)" '[ "$r" = "rc 79 after 0 
 r=$(run "$S|-|OK")
 ck "one missed answer does not end the wait ($r)" '[ "$r" = "rc 0 after 20 s" ]'
 
+r=$(run "$S" KILL_AT=1)
+ck "a caller's timeout under the queue wait is not silent ($r)" '[[ $r == "rc 143 "* ]] && grep -q "STOPPED p after 0 s in the GPU queue: nothing was rendered" "$tmp/err"'
+ck "nor does it leave a queue file" '[ -z "$(ls "$tmp/w" | grep gpu-shot-queue)" ]'
+: >"$tmp/waits"; r=$(run "$S|$S|$S|OK" HEAVY_WAIT_FILE="$tmp/waits")
+w=$(awk '$1=="B"{ if (d++==0) t=$2 } $1=="E"{ if (d>0 && --d==0) w+=$2-t } END{ print w+0, d+0 }' "$tmp/waits")
+ck "the queue does not count against a heavy job's cap, and the wait is closed when taken ($r: $w)" '[ "$w" = "30 0" ]'
+: >"$tmp/waits"; r=$(run "BUSY somebody is using it" HEAVY_WAIT_FILE="$tmp/waits")
+ck "a refusal closes the wait too" '[ "$(tail -1 "$tmp/waits" | cut -c1)" = E ]'
+
 # The box's side: the refusal names live slot holders and skips a record whose process is gone.
 rem=$(sed -n "/^read -r -d '' REMOTE_SHOT/,/^EOF\$/p" "$src" | sed '1d;$d')
-mkdir -p "$tmp/home/gpu"; ( cd "$tmp/home/gpu" && : >.gate && echo "$$ $(date +%s) fc import" >shot.1.who && echo "999999999 1 old render" >shot.2.who )
+mkdir -p "$tmp/home/gpu"; ( cd "$tmp/home/gpu" && : >.gate && mkdir shot.ahead && : >shot.ahead/$$ && : >shot.ahead/$PPID && echo "$$ $(date +%s) fc render" >shot.1.who && echo "999999999 1 old render" >shot.2.who )
 r=$(cd "$tmp/home/gpu" && flock shot.1.lock flock shot.2.lock env HOME="$tmp/home" bash -c 'person_here() { return 1; }; plan_fits() { :; }; plan_late() { return 1; }
 '"$rem" _ probe p 0 1 60 godot 2>&1)
-ck "the box names the live slot holder and its phase ($r)" '[[ $r == "BUSY both shot slots: fc (import, "*" s)" ]]'
+ck "the box names the live slot holder and its phase ($r)" '[[ $r == "BUSY both shot slots: fc (render, "*" s)" ]]'
 exit $((fail>0))

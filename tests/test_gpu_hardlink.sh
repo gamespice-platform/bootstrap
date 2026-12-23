@@ -19,7 +19,7 @@ head -c 300000 /dev/urandom > .godot/imported/a.ctex; echo md5 > .godot/imported
 echo c > .godot/global_script_class_cache.cfg; echo e > .godot/editor_cache; echo log > .godot/test-logs/x
 echo deadbeef > "$g/ws/p~src/.tree-hash"
 cd "$g" || exit 1
-fill() { local w=$1; shift; ( cd "$h" && env HOME=$h "$@" bash "$h/fill.sh" 'p~src' p "ws/$w/p" deadbeef --exclude '.godot/' ); }
+fill() { local w=$1; shift; ( cd "$h" && env HOME=$h "$@" bash "$h/fill.sh" 'p~src' p "ws/$w/p" deadbeef t1 --exclude '.godot/' ); }
 fill p; rc=$?
 ck "fill ok" '[ $rc = 0 ]'
 ck "big file is a hardlink to the ~src copy" '[ "$(stat -c %h "$g/ws/p/p/maps/a.bsp")" = 2 ]'
