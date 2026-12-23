@@ -2,7 +2,7 @@
 # heavy (2026-11-13): a headless godot job that runs here in a never-imported project (no class cache) imports first in
 # its own slot, so hv no longer queues a separate local --import that the box taking the job would make useless; an
 # imported project, an --import job and a game.sh job get no extra import. A waiter whose directory was removed exits 66.
-# A fake godot logs its arguments; nothing real runs or is queued.
+# HOME is the scratch directory, since heavy puts ~/.local/bin (the real godot) first. A fake godot logs its arguments; nothing real runs or is queued.
 set -u
 bin_override=${HEAVY_BIN:-}
 for v in $(compgen -e | grep -E '^(HEAVY_|GPU_)'); do unset "$v"; done
@@ -19,7 +19,7 @@ echo 0 > "$tmp/cg/memory.swap.current"; printf 'inactive_file 0\nactive_file 0\n
 echo $(( 4096 * 1048576 )) > "$tmp/cg/memory.max"; echo 1048576 > "$tmp/cg/memory.current"
 run() { # dir maxwait cmd...
 	local d=$1 w=$2; shift 2
-	( cd "$d" && LOG=$tmp/log PATH="$tmp/bin:$PATH" HEAVY_DIR=$tmp/dir HEAVY_CGROUP=$tmp/cg HEAVY_JOB_MAX_GB=0 HEAVY_JOB_CPUS=1 \
+	( cd "$d" && HOME=$tmp LOG=$tmp/log PATH="$tmp/bin:$PATH" HEAVY_DIR=$tmp/dir HEAVY_CGROUP=$tmp/cg HEAVY_JOB_MAX_GB=0 HEAVY_JOB_CPUS=1 \
 	  HEAVY_OFFLOAD= GPU_OFFLOAD=0 HEAVY_SLOTS_BUILD=2 HEAVY_SLOTS_CHECK=2 HEAVY_MIN_AVAIL_GB=1 HEAVY_MAX_WAIT=$w \
 	  timeout 60 "$src" -- "$@" >"$tmp/out" 2>&1 ); echo $?
 }
@@ -40,7 +40,7 @@ mkdir -p "$tmp/gone"
 ( exec 3>>"$tmp/dir/build.1.lock"; flock 3; exec sleep 20 ) & holder=$!
 sleep 0.3
 ( sleep 2; rm -rf "$tmp/gone" ) &
-rc=$( ( cd "$tmp/gone" && LOG=$tmp/log PATH="$tmp/bin:$PATH" HEAVY_DIR=$tmp/dir HEAVY_CGROUP=$tmp/cg HEAVY_JOB_MAX_GB=0 HEAVY_JOB_CPUS=1 \
+rc=$( ( cd "$tmp/gone" && HOME=$tmp LOG=$tmp/log PATH="$tmp/bin:$PATH" HEAVY_DIR=$tmp/dir HEAVY_CGROUP=$tmp/cg HEAVY_JOB_MAX_GB=0 HEAVY_JOB_CPUS=1 \
 	HEAVY_OFFLOAD= GPU_OFFLOAD=0 HEAVY_SLOTS_BUILD=1 HEAVY_MIN_AVAIL_GB=1 HEAVY_MAX_WAIT=15 \
 	timeout 30 "$src" -- ./game.sh test y >"$tmp/out" 2>&1 ); echo $? )
 kill "$holder" 2>/dev/null; wait 2>/dev/null
