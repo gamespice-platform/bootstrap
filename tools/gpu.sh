@@ -2468,9 +2468,9 @@ offer_try() {
 # GPU boxes that take suites now and hold this project's copy, most room first; and, once ph is at GPU_SPREAD_CPU (50) % CPU,
 # GPU boxes that hold another copy of its repo (only the delta is uploaded). Then ph, then boxes that hold neither: uploads
 # share two 7 MB/s slots, and a full copy took 13 minutes with a suite slot held. Boxes that take nothing now go last. Only the order changes: every box is still offered, and admission still decides there.
-# Left alone: a pinned job, GPU_SUITE_BOXES, tool and real-time jobs, GPU_ADAPTIVE=0, GPU_RANK=0.
+# Left alone: a pinned job, a GPU_SUITE_BOXES other than the default list (/etc/heavy.conf exports that one for every job), tool and real-time jobs, GPU_ADAPTIVE=0, GPU_RANK=0.
 rank_boxes() {
-	if [[ ${GPU_RANK:-1} == 0 || ${ADAPT:-1} != 1 || -n ${GPU_BOX:-}${GPU_SUITE_BOXES:-} || ${UW_KIND:-} == tool || $# -lt 2 ]] || realtime_job; then
+	if [[ ${GPU_RANK:-1} == 0 || ${ADAPT:-1} != 1 || -n ${GPU_BOX:-} || ${GPU_SUITE_BOXES:-ph staging02 staging} != "ph staging02 staging" || ${UW_KIND:-} == tool || $# -lt 2 ]] || realtime_job; then
 		printf '%s\n' "$@"; return 0
 	fi
 	local b free state util c room repo spread=1 warm=() near=() cold=() rest=() none=()

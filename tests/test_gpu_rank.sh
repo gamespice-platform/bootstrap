@@ -38,10 +38,11 @@ t 'a held GPU box goes last' 'staging02 ph staging' proj "$busy" "$s2" '0 12 6 g
 t 'a box that does not answer goes last' 'staging ph staging02' proj "$quiet" '0 0 0 down' "$s1"
 t 'nothing answers: the given order' 'ph staging02 staging' proj '0 0 0 down' '0 0 0 down' '0 0 0 down'
 t 'no CPU sample on ph: GPU boxes first' 'staging staging02 ph' cold '30 64 60 ok cpu=-,load=1/40' "$s2" "$s1"
-for e in GPU_RANK=0 ADAPT=0 GPU_BOX=ph GPU_SUITE_BOXES=ph UW_KIND=tool RT=1; do
+for e in GPU_RANK=0 ADAPT=0 GPU_BOX=ph GPU_SUITE_BOXES=ph 'GPU_SUITE_BOXES=staging02 staging ph' UW_KIND=tool RT=1; do
 	t "$e keeps the order" 'ph staging02 staging' proj "$busy" "$s2" "$s1" "$e"
 	[[ ! -s $h/calls ]] || { echo "FAIL $e still asked a box"; fail=1; }
 done
+t 'the default list from heavy.conf is ranked' 'staging staging02 ph' proj "$busy" "$s2" "$s1" 'GPU_SUITE_BOXES=ph staging02 staging'
 t 'two rankings' 'staging staging02 ph' proj "$busy" "$s2" "$s1" TWICE=1
 [[ $(wc -l <"$h/calls") == 3 ]] && echo "ok   second ranking uses the cache" || { echo "FAIL cache: $(wc -l <"$h/calls") calls"; fail=1; }
 [[ $fail == 0 ]] && echo "all passed" || { echo FAILED; exit 1; }
