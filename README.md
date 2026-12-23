@@ -252,6 +252,8 @@ These are for people working on the family itself.
 
 Captures (`gpu.sh shot`) come first: while one waits for a GPU box, `offer` keeps suites on the CPU boxes (ph). `GPU_SHOT_PRIORITY=0` turns that off.
 
+A box copy never takes another tree's file for yours: `gpu.sh` notes which tree (host and path) each copy came from and compares contents (`rsync --checksum`) when a new worktree starts from a sibling's copy or a copy is reused by a different tree. Updates from the same tree compare size and mtime to the nanosecond.
+
 Run GPU captures and `gpu.sh` as gamedev (`sudo -u gamedev ...`): the `christian` user has no `~/.ssh/gpu-laptop` key, so a capture started as christian never reaches a box, and only gamedev can see every agent's jobs.
 
 ## Used by

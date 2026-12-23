@@ -374,6 +374,14 @@ unresolved_except_loops() {
 # per box and project on this host (GPU_SYNC_LOCK_DIR, default /tmp/gpu-sync-locks), so a shard's suites wait for the
 # one transfer instead of each starting their own. GPU_SYNC_ONCE=0 is the old direct upload into each workspace.
 
+# ---- never another tree's content (2026-12-23) ----
+# rsync's quick check takes a file with the same size and mtime for the same file. Across trees that is wrong: a new
+# worktree starts from a sibling's copy (--link-dest) and kept the sibling's content, so a "before" run tested the fixed
+# code. tree_id (host + real path) is part of tree_hash and is noted beside each copy (ws/<name>~src/.source,
+# <dest>.source); a copy made from, or over, files of another tree compares contents (--checksum). Updates from the same
+# tree keep the quick check, to the nanosecond (--modify-window=-1), as tree_hash does.
+tree_id() { printf '%s:%s' "$(hostname)" "$(readlink -f "$1")"; }
+
 # tree_hash <dir> [<project-relative path left out of the copy>...]: a hash of what the copy to a box ships: every entry,
 # links followed as --copy-links does, with type, mode, size and mtime in ns (rsync's quick check, finer), plus the list of
 # left-out paths. .godot, .git and screenshots directories are left out as the copy leaves them out; anything the hash
@@ -383,6 +391,7 @@ tree_hash() {
 	[[ -d $d ]] || return 1
 	for p in "$@"; do pr+=(-o -path "./$p"); done
 	{ printf 'x %s\n' "$@"
+	  printf 'id %s\n' "$(tree_id "$d")"
 	  ( cd "$d/" && LC_ALL=C find -L . \( -type d \( -name .godot -o -name .git -o -name screenshots \) "${pr[@]}" \) -prune \
 		-o -printf '%y %m %s %T@ %P\n' 2>/dev/null ) | LC_ALL=C sort
 	} | md5sum | cut -c1-32
@@ -406,7 +415,7 @@ own_hash() {
 # Runs on the box: fills ws/<wsid>/<project> from ws/<src>/<project> when the stamp there is the tree dev02 hashed.
 read -r -d '' WS_FROM_SRC <<'EOF' || true
 set -u
-src=$1 project=$2 dest=$3 h=$4; shift 4
+src=$1 project=$2 dest=$3 h=$4 tid=$5; shift 5
 cd ~/gpu || exit 3
 mkdir -p suite
 exec 8>>"suite/$src.lock"
@@ -415,6 +424,11 @@ touch "ws/$src" 2>/dev/null
 at() { [ "$(cat "ws/$src/.tree-hash" 2>/dev/null)" = "$h" ] || { echo "gpu.sh: ws/$src on $(hostname) is not at tree $h $1 the copy into $dest" >&2; exit 5; }; }
 at before
 mkdir -p "$dest" || exit 6
+# A workspace last filled from another tree (or by an unknown one) is compared by content, not by size and mtime.
+sum=()
+[ "$(cat "$dest.source" 2>/dev/null)" = "$tid" ] || [ -z "$(ls -A "$dest")" ] || sum=(--checksum)
+rm -f "$dest.source"
+set -- --modify-window=-1 "${sum[@]}" "$@"
 # Files of GPU_HARDLINK_MIN (256K) and up (maps, models, textures: read-only inputs nothing rewrites in place) are
 # hardlinks to the ~src copy, smaller ones (.import, cfg, scripts, which a job may rewrite in place) are copies. A copy
 # shares no bytes, so a filesystem without hardlinks (or GPU_HARDLINK=0) falls back to the plain full copy.
@@ -425,6 +439,7 @@ else
 	rsync -a --delete "$@" "ws/$src/$project/" "$dest/" || exit 6
 fi
 at after
+printf '%s\n' "$tid" > "$dest.source"
 touch "$dest" 2>/dev/null
 exit 0
 EOF
@@ -460,6 +475,23 @@ sync_repo_id() {
 	local c; c=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
 	c=$(dirname "$c"); printf '%s' "${c##*/}" | tr -c 'A-Za-z0-9._-' '_'
 }
+# sync_prepare <name> <repo> <tree id>: readies ws/<name>~src on $BOX for an upload. Prints "other" when files already there
+# may be another tree's, and "donor <dir>" for a finished copy of the same repo to --link-dest (another worktree of it,
+# same game, same shared addons): identical files are hardlinked, not sent, so a new worktree name uploads its delta,
+# not 3 GB (2026-12-01: 536 s for a worktree of a repo the box already had). The janitor leaves a copy touched in the
+# last 10 minutes alone, so it is touched here (the hash and the queue before this can take longer).
+sync_prepare() {
+	local name=$1 repo=$2 src="$1~src" q; q=$(printf '%q' "$3")
+	"${SSHQ[@]}" "mkdir -p gpu/ws/$src/$name && rm -f gpu/ws/$src/.tree-hash && touch gpu/ws/$src gpu/ws/$src/$name
+		[ \"\$(cat gpu/ws/$src/.source 2>/dev/null)\" = $q ] || [ -z \"\$(ls -A gpu/ws/$src/$name)\" ] || echo other
+		rm -f gpu/ws/$src/.source
+		[ -z '$repo' ] || printf '%s\n' '$repo' > gpu/ws/$src/.repo
+		[ -z '$repo' ] || for d in \$(ls -dt gpu/ws/*~src 2>/dev/null); do
+			[ \"\$d\" != gpu/ws/$src ] && [ \"\$(cat \$d/.repo 2>/dev/null)\" = '$repo' ] && [ -f \$d/.tree-hash ] || continue
+			for x in \$d/*/; do [ -d \"\$x\" ] && { echo \"donor \$PWD/\${x%/}\"; break; }; done; break
+		done" </dev/null
+}
+
 # sync_tree <dir> <name> <dest, relative to ~/gpu on the box> [the job's extra rsync filter args, --exclude /<path> pairs]:
 # <dir> into ~/gpu/<dest> on $BOX, uploading only when the box's ws/<name>~src copy is not at this tree. Returns non-zero,
 # with a line on stderr, on any failure. sync_ws (a suite workspace), sync_project (godot/<name>) and shot_on (shot/<name>)
@@ -477,11 +509,11 @@ sync_tree() {
 }
 sync_tree_once() {
 	local dir=$1 name=$2 dest=$3; shift 3
-	local ex=("$@") paths=() i src="$name~src" h h2 o o2 st= try fd q rc t0=$SECONDS repo= donor= ld=()
+	local ex=("$@") paths=() i src="$name~src" h h2 o o2 st= try fd q rc t0=$SECONDS repo= donor= ld=() tid was
 	local filt=(--exclude '.godot/' --exclude '.git/' --exclude 'screenshots/' "${ex[@]}")
 	if [[ ${GPU_SYNC_ONCE:-1} == 0 ]]; then
-		"${SSHQ[@]}" "mkdir -p gpu/$dest" </dev/null || return 1
-		rsync -az --delete --copy-links "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/$dest/"; return
+		"${SSHQ[@]}" "mkdir -p gpu/$dest && rm -f gpu/$dest.source" </dev/null || return 1
+		rsync -az --delete --copy-links --checksum "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/$dest/"; return
 	fi
 	for ((i = 0; i < ${#ex[@]}; i++)); do [[ ${ex[i]} == --exclude && ${ex[i+1]:-} == /* ]] && paths+=("${ex[i+1]#/}"); done
 	local ldir=${GPU_SYNC_LOCK_DIR:-/tmp/gpu-sync-locks} lk
@@ -498,6 +530,7 @@ sync_tree_once() {
 	(( SECONDS - t0 < 2 )) || echo "gpu.sh: waited $((SECONDS - t0)) s for another job's copy of $name to $BOX" >&2
 	box_lock "$name" || { wait_note E; exec {fd}<&-; return 1; }
 	wait_note E
+	tid=$(tree_id "$dir")
 	h=$(tree_hash "$dir" "${paths[@]}") || { box_unlock; exec {fd}<&-; echo "gpu.sh: cannot hash $dir: $(cd "$dir" && find -L . -name .git -prune -o -name .godot -prune -o -printf '' 2>&1 | head -2 | tr '\n' ' ')(fix the tree; every box would fail the same way)" >&2; return 3; }
 	st=$("${SSHQ[@]}" "cat gpu/ws/$src/.tree-hash 2>/dev/null" </dev/null) || st=
 	if [[ $st == "$h" ]]; then
@@ -508,26 +541,20 @@ sync_tree_once() {
 		st=
 		repo=$(sync_repo_id "$dir")
 		for try in 1 2 3; do
-			# The janitor leaves a copy touched in the last 10 minutes alone, so touch it now (the hash and the queue before
-			# this can take longer). A copy of the same repo already on the box (another worktree of it, same game, same
-			# shared addons) is the --link-dest: files it has identical are hardlinked, not sent, so a new worktree name
-			# uploads its delta, not 3 GB (2026-12-01: 536 s for a worktree of a repo the box already had).
-			donor=$("${SSHQ[@]}" "mkdir -p gpu/ws/$src/$name && rm -f gpu/ws/$src/.tree-hash && touch gpu/ws/$src gpu/ws/$src/$name
-				[ -z '$repo' ] || printf '%s\n' '$repo' > gpu/ws/$src/.repo
-				[ -z '$repo' ] || for d in \$(ls -dt gpu/ws/*~src 2>/dev/null); do
-					[ \"\$d\" != gpu/ws/$src ] && [ \"\$(cat \$d/.repo 2>/dev/null)\" = '$repo' ] && [ -f \$d/.tree-hash ] || continue
-					for x in \$d/*/; do [ -d \"\$x\" ] && { echo \"\$PWD/\${x%/}\"; break; }; done; break
-				done" </dev/null) || break
-			ld=(); [[ -z $donor ]] || { ld=(--link-dest="$donor/"); echo "gpu.sh: $name on $BOX starts from ${donor##*/gpu/ws/} (same repo); sending the delta" >&2; }
+			was=$(sync_prepare "$name" "$repo" "$tid") || break
+			donor=$(sed -n 's/^donor //p' <<<"$was")
+			# Once set, the content comparison stays for the retries.
+			[[ -z $was || ${ld[0]:-} == --checksum ]] || ld=(--checksum)
+			[[ -z $donor ]] || { ld=(--checksum --link-dest="$donor/"); echo "gpu.sh: $name on $BOX starts from ${donor##*/gpu/ws/} (same repo); sending the delta" >&2; }
 			o=$(own_hash "$dir" "${paths[@]}") || break
-			rsync -az --delete --copy-links "${ld[@]}" "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/ws/$src/$name/" || break
+			rsync -az --delete --copy-links --modify-window=-1 "${ld[@]}" "${filt[@]}" -e "$RSH" "$dir/" "$HOST:gpu/ws/$src/$name/" || break
 			h2=$(tree_hash "$dir" "${paths[@]}") || break
 			o2=$(own_hash "$dir" "${paths[@]}") || break
 			# Only linked (shared) trees or import outputs changed: keep this copy and stamp it with the hash taken before
 			# it, which the tree no longer has, so the next job uploads the delta instead of trusting a mixed copy.
 			[[ $h2 != "$h" && $o2 == "$o" ]] && echo "gpu.sh: linked or imported files under $dir changed during its upload to $BOX (another agent's import of a shared addon?); keeping this copy" >&2
 			if [[ $h2 == "$h" || $o2 == "$o" ]]; then
-				"${SSHQ[@]}" "printf '%s\n' $h > gpu/ws/$src/.tree-hash" </dev/null && st=$h
+				"${SSHQ[@]}" "printf '%s\n' $(printf '%q' "$tid") > gpu/ws/$src/.source && printf '%s\n' $h > gpu/ws/$src/.tree-hash" </dev/null && st=$h
 				break
 			fi
 			echo "gpu.sh: $dir changed during its upload to $BOX; uploading again ($try/3)" >&2
@@ -536,7 +563,7 @@ sync_tree_once() {
 		[[ $st == "$h" ]] || { box_unlock; exec {fd}<&-; echo "gpu.sh: uploading $name to $BOX failed" >&2; return 1; }
 		echo "gpu.sh: uploaded $name (tree ${h:0:12}) to $BOX in $((SECONDS - t0)) s" >&2
 	fi
-	q=$(printf '%q ' "$src" "$name" "$dest" "$h" "${filt[@]}")
+	q=$(printf '%q ' "$src" "$name" "$dest" "$h" "$tid" "${filt[@]}")
 	rc=0; timeout -k 5 "${GPU_SYNC_COPY_TIMEOUT:-900}" "${SSH[@]}" "bash -c $(printf '%q' "$WS_FROM_SRC") _ $q" </dev/null || rc=$?
 	box_unlock; exec {fd}<&-
 	(( rc == 0 )) || echo "gpu.sh: filling gpu/$dest from ws/$src on $BOX failed (rc $rc)" >&2
@@ -1778,12 +1805,13 @@ stage_sibling() {
 		[[ $dd =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && $dd != *..* && $dd != .godot* && -d $src/$dd ]] &&
 			( cd "$src" && find "$dd" -type f -print0 ) >>"$list"
 	done
-	fp=$( { cat "$list"; ( cd "$src" && xargs -0 -r stat -L -c '%s %Y' -- <"$list" 2>/dev/null ); } | sha1sum | cut -c1-16 )
+	fp=$( { tree_id "$src"; cat "$list"; ( cd "$src" && xargs -0 -r stat -L -c '%s %.9Y' -- <"$list" 2>/dev/null ); } | sha1sum | cut -c1-16 )
 	local rs=(-e "$RSH")
 	if ! "${SSHQ[@]}" "[ -f ~/gpu/sib/$name/$fp/.complete ] && touch ~/gpu/sib/$name/$fp/.complete"; then
 		"${SSHQ[@]}" "mkdir -p ~/gpu/sib/$name" || { rm -f "$list"; return 1; }
 		local tmp="gpu/sib/$name/.tmp.$fp.$$"
-		rsync -a --copy-links --from0 --files-from="$list" "${rs[@]}" \
+		# latest may hold another tree's version of this sibling: compare contents.
+		rsync -a --checksum --copy-links --from0 --files-from="$list" "${rs[@]}" \
 			--link-dest="$REMOTE_HOME/gpu/sib/$name/latest/" "$src/" "$HOST:$tmp/" || { rm -f "$list"; return 1; }
 		"${SSHQ[@]}" "cd ~/gpu/sib/$name && touch .tmp.$fp.$$/.complete && { mv -T .tmp.$fp.$$ $fp 2>/dev/null || rm -rf .tmp.$fp.$$; } && ln -sfn $fp latest" || { rm -f "$list"; return 1; }
 	fi
@@ -1818,7 +1846,7 @@ stage_link_dir() {
 		"${SSHQ[@]}" "mkdir -p ~/gpu/sib/$key" </dev/null || { rm -f "$list"; return 1; }
 		local tmp="gpu/sib/$key/.tmp.$fp.$$"
 		echo "gpu.sh: staging $t on $BOX (once per content; later shots reuse it)" >&2
-		rsync -a --copy-links --from0 --files-from="$list" "${rs[@]}" \
+		rsync -a --modify-window=-1 --copy-links --from0 --files-from="$list" "${rs[@]}" \
 			--link-dest="$REMOTE_HOME/gpu/sib/$key/latest/" "$t/" "$HOST:$tmp/" || { rm -f "$list"; return 1; }
 		"${SSHQ[@]}" "cd ~/gpu/sib/$key && touch .tmp.$fp.$$/.complete && { mv -T .tmp.$fp.$$ $fp 2>/dev/null || rm -rf .tmp.$fp.$$; } && ln -sfn $fp latest" </dev/null || { rm -f "$list"; return 1; }
 	fi

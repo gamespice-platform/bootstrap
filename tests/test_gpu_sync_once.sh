@@ -12,7 +12,7 @@ fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
-fns=$(sed -n '/^tree_hash() {/,/^}/p;/^own_hash() {/,/^}/p;/^read -r -d .. WS_FROM_SRC/,/^EOF$/p;/^box_lock() {/,/^}/p;/^box_unlock() {/,/^}/p;/^sync_tree() {/,/^}/p;/^sync_tree_once() {/,/^}/p;/^sync_repo_id() {/,/^}/p;/^sync_ws() {/p;/^sync_dir_once() {/,/^}/p;/^sync_loopsafe() {/,/^}/p;/^loop_links() {/,/^}/p;/^unresolved_links() {/,/^}/p;/^unresolved_except_loops() {/,/^}/p' "$src")
+fns=$(sed -n '/^tree_id() {/p;/^sync_prepare() {/,/^}/p;/^tree_hash() {/,/^}/p;/^own_hash() {/,/^}/p;/^read -r -d .. WS_FROM_SRC/,/^EOF$/p;/^box_lock() {/,/^}/p;/^box_unlock() {/,/^}/p;/^sync_tree() {/,/^}/p;/^sync_tree_once() {/,/^}/p;/^sync_repo_id() {/,/^}/p;/^sync_ws() {/p;/^sync_dir_once() {/,/^}/p;/^sync_loopsafe() {/,/^}/p;/^loop_links() {/,/^}/p;/^unresolved_links() {/,/^}/p;/^unresolved_except_loops() {/,/^}/p' "$src")
 [[ $fns == *"tree_hash() {"* && $fns == *"own_hash() {"* && $fns == *WS_FROM_SRC* && $fns == *"sync_ws() {"* && $fns == *"box_lock() {"* && $fns == *"sync_tree() {"* ]] || { echo "FAIL could not cut the sync code out of $src"; exit 1; }
 
 box=$root/box
@@ -35,8 +35,8 @@ EXARGS=(--exclude /addons/sib --exclude /maps/maps)
 # run_sync <wsid> [env...]: one job's sync_ws in its own bash, as offer_on calls it (under set -eE).
 run_sync() {
 	local ws=$1; shift
-	env "$@" ROOTT="$root" BOX_HOME="$box" PROJ_DIR="$p" GPU_SYNC_LOCK_DIR="$root/locks" bash -c 'set -eE
-project=proj BOX=fake HOST=h RSH=true
+	env "$@" ROOTT="$root" BOX_HOME="$box" PROJ_DIR="${PDIR:-$p}" GPU_SYNC_LOCK_DIR="$root/locks" bash -c 'set -eE
+project=${PNAME:-proj} BOX=fake HOST=h RSH=true
 die() { echo "gpu.sh: $*" >&2; exit 2; }
 SSH=("$ROOTT/bin/fakessh"); SSHQ=(timeout -k 5 25 "$ROOTT/bin/fakessh")
 # rsync stub: h:<path> is <box>/<path>; -e and its value dropped; every upload (local -> h:) counted, with an optional
@@ -105,7 +105,7 @@ wait
 n_ok=0; for w in proj 'proj~2' 'proj~3' 'proj~4'; do same "$w" && n_ok=$((n_ok + 1)); done
 [[ $(uploads) == 1 && $n_ok == 4 ]] && ok "4 concurrent jobs: 1 upload, 4 correct workspaces" || bad "concurrent: uploads=$(uploads) correct=$n_ok $(cat "$root"/par.*)"
 # 7. the box side refuses a copy whose stamp is not the tree asked for
-out=$(cd "$box" && HOME=$box bash -c "$(sed -n '/^read -r -d .. WS_FROM_SRC/,/^EOF$/p' "$src" | sed '1d;$d')" _ 'proj~src' proj 'ws/proj~5/proj' deadbeef 2>&1); rc=$?
+out=$(cd "$box" && HOME=$box bash -c "$(sed -n '/^read -r -d .. WS_FROM_SRC/,/^EOF$/p' "$src" | sed '1d;$d')" _ 'proj~src' proj 'ws/proj~5/proj' deadbeef x 2>&1); rc=$?
 [[ $rc == 5 && ! -e $box/gpu/ws/proj~5/proj/a.txt ]] && ok "box: stale stamp refused, nothing copied" || bad "box stale stamp: rc=$rc out=$out"
 # 8. a stamp removed on the box (janitor pruned the ~src copy): uploads again
 rm -rf "$box/gpu/ws/proj~src"; rm -f "$root/uploads"
@@ -181,5 +181,24 @@ rm -rf "$box/gpu"; mkdir -p "$box/gpu"; rm -f "$root/uploads"
 out=$(run_sync x SYNC_FN=shot 2>&1); rc=$?
 [[ $rc == 0 && $out != *"cannot hash"* && $out == *WARNING* && $(uploads) == 1 && ! -e $box/gpu/shot/proj/maps/maps && -e $box/gpu/shot/proj/a.txt ]] &&
 	ok "shot copy: loop link left out with a warning, tree hashed and uploaded" || bad "shot copy: rc=$rc uploads=$(uploads) $out"
+
+# 17. never another tree's content: two worktrees of one repo, a.gd with the same size and mtime but other content
+rm -rf "$box/gpu"; mkdir -p "$box/gpu"
+git init -q "$root/repo" && git -C "$root/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty --no-verify -m i
+for n in one two; do git -C "$root/repo" worktree add -q --detach "$root/wt-$n"; echo "tree-$n" > "$root/wt-$n/a.gd"; touch -d '2026-01-01' "$root/wt-$n/a.gd"; done
+got() { cat "$box/gpu/$1/a.gd" 2>/dev/null; }
+tree() { local d=$1 n=$2 w=$3; shift 3; PDIR="$root/wt-$d" run_sync "$w" PNAME="$n" "$@" > "$root/tree.log" 2>&1 || bad "tree $d as $n: $(cat "$root/tree.log")"; }
+tree one wt-one wt-one; tree two wt-two wt-two
+[[ $(got ws/wt-two/wt-two) == tree-two && $(got ws/wt-two~src/wt-two) == tree-two ]] && ok "sibling worktree copy: own content, not the donor's" || bad "donor leak: $(got ws/wt-two/wt-two)"
+# 18. two trees under one name (same metadata, so only the tree id differs): the ~src copy and the workspace follow the tree
+tree one proj proj; tree two proj proj
+[[ $(got ws/proj/proj) == tree-two ]] && ok "same name, other tree: uploaded and filled with its content" || bad "same name: $(got ws/proj/proj)"
+# 19. a workspace last filled from another tree, the ~src copy already at this one; and the direct upload
+tree one proj 'proj~2'; tree two proj proj; tree one proj proj
+[[ $(got ws/proj/proj) == tree-one ]] && ok "workspace reused by another tree: its content" || bad "workspace reuse: $(got ws/proj/proj)"
+tree two proj proj GPU_SYNC_ONCE=0
+[[ $(got ws/proj/proj) == tree-two ]] && ok "GPU_SYNC_ONCE=0 over another tree: its content" || bad "direct: $(got ws/proj/proj)"
+tree one proj proj
+[[ $(got ws/proj/proj) == tree-one ]] && ok "after a direct upload: the next tree's content" || bad "after direct: $(got ws/proj/proj)"
 
 exit $fail
