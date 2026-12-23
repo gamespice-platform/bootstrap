@@ -8,7 +8,7 @@
 # -Jobs N / $env:GS_FETCH_JOBS (default 8): downloads in flight at once across all packs; 0 = unlimited, 1 = one file at a time as before.
 # Every file is still hash-checked and a failed pack is named on the error stream (exit 1) while the others carry on.
 # gs-bootstrap\.env, the lock's origin and mirrors, https://content.gamespice.net. (-Skip is the older name of -Except.)
-# A non-prod CDN replaces a kind "pack" pin with its "-dev.N" latest.json version; $env:GS_CDN_PIN=1 keeps the pins.
+# A non-prod CDN replaces a kind "pack" pin (or an older "store" pin) with its "-dev.N" latest.json version; $env:GS_CDN_PIN=1 keeps the pins.
 param([Parameter(Mandatory)][string]$Lock, [string]$Root, [string]$From, [string]$Cdn, [string]$Cfg, [string]$Packs, [int]$Jobs = -1,
       [Alias('Skip')][string[]]$Except = @(), [string[]]$Only = @(), [switch]$List, [switch]$TrustDevCa, [switch]$KeepExisting)
 # -File passes `-Only a,b` as ONE string "a,b"; split it so both forms of calling work (5.1 and 7).
@@ -110,8 +110,10 @@ foreach ($p in $doc.packs) {
     $why = Why $p
     if ($List) { Write-Host ("{0} {1} {2} {3}" -f $(if ($why) { 'skip ' } else { 'fetch' }), $p.id, $p.version, $why); continue }
     $unpinned = $false
-    if ($devLatest -and $kind -eq 'pack') {
+    if ($devLatest -and ($kind -eq 'pack' -or $kind -eq 'store')) {
         $dv = Get-DevLatest $p.id
+        # A store is repo content: never step back.
+        if ($dv -and $kind -eq 'store' -and [version](($dv -split '[-+]')[0]) -le [version](($p.version -split '[-+]')[0])) { $dv = '' }
         if ($dv -and $dv -cne $p.version) {
             Write-Host "dev-latest $($p.id) $($p.version) -> $dv (unpinned, lock untouched)"
             $p.version = $dv; $unpinned = $true   # in memory only

@@ -57,7 +57,7 @@ fi
 case "$JOBS" in ''|*[!0-9]*) echo "fetch_lock: --jobs / GS_FETCH_JOBS needs a number (0 = unlimited), got '$JOBS'" >&2; exit 2 ;; esac
 command -v python3 >/dev/null || { echo "fetch_lock: python3 is needed" >&2; exit 2; }
 exec python3 -I - "$LOCK" "$ROOT" "$FROM" "$SKIP" "$ONLY" "$PACKS" "$HERE" "$CFG" "$CDN" "$LIST" "$JOBS" "$KEEP" <<'PY'
-import base64, fnmatch, hashlib, json, math, os, ssl, sys, time, urllib.request, urllib.error, zlib
+import base64, fnmatch, hashlib, json, math, os, re, ssl, sys, time, urllib.request, urllib.error, zlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 lock, root, base, skip, only, packs, here, cfg, cdn, listing, jobs, keep = sys.argv[1:13]
@@ -281,6 +281,7 @@ def dev_latest(pid):
         v = json.load(get(bases[0] + "/" + pid + "/latest.json")).get("version", "")
         return v if "-dev." in v else ""
     except Exception: return ""
+def base_ver(v): return [int(n) for n in re.findall(r"\d+", re.split(r"[-+]", v)[0])]
 
 def run_all(calls):
     # calls: zero-argument functions, each one download (the --jobs cap is SEM, inside fetch). All run; the first failure is
@@ -304,7 +305,8 @@ def do_pack(p):
     # One lock entry, start to finish. Returns 1 when it failed (reported on stderr), else 0.
     pid, ver, into, kind = p["id"], p["version"], p.get("into", ""), p.get("kind", "pack")
     mh = pinned(p); stamp_sha = mh(bases[0])
-    dv = dev_latest(pid) if DEVLATEST and kind == "pack" else ""
+    dv = dev_latest(pid) if DEVLATEST and kind in ("pack", "store") else ""
+    if dv and kind == "store" and base_ver(dv) <= base_ver(ver): dv = ""   # a store is repo content: never step back
     if dv and dv != ver:
         print("dev-latest", pid, ver, "->", dv, "(unpinned, lock untouched)"); ver = dv; mh = lambda b: None; stamp_sha = "dev-latest"
     if kind == "pack" and packs:

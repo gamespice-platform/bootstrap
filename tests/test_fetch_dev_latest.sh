@@ -1,6 +1,6 @@
 #!/bin/bash
 # Dev latest in fetch_lock.sh, and in fetch_lock.ps1 where pwsh exists: a non-prod CDN's "-dev.N" latest.json replaces a pack's pin,
-# GS_CDN_PIN=1 keeps it, a non-dev latest keeps it, a store entry keeps it, the lock is never written. No network.
+# GS_CDN_PIN=1 keeps it, a non-dev latest keeps it, a store entry takes only a newer one, the lock is never written. No network.
 set -u
 SRC="$(cd "$(dirname "$0")/.." && pwd)"; T="$(mktemp -d)"; pid=""
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$T"' EXIT
@@ -20,7 +20,7 @@ def pack(pid, ver):
     open(os.path.join(d, "manifest.json"), "wb").write(man)
     return hashlib.sha256(man).hexdigest()
 lock = []
-for name, latest, kind in (("zz-dev", "1.0.1-dev.2", "pack"), ("zz-rel", "1.0.1", "pack"), ("zz-art", "1.0.1-dev.2", "store")):
+for name, latest, kind in (("zz-dev", "1.0.1-dev.2", "pack"), ("zz-rel", "1.0.1", "pack"), ("zz-art", "1.0.1-dev.2", "store"), ("zz-old", "0.9.0-dev.1", "store")):
     pid = "o/" + name
     sha = pack(pid, "1.0.0"); pack(pid, latest)
     json.dump({"version": latest}, open(os.path.join(t, "cdn/content", pid, "latest.json"), "w"))
@@ -33,14 +33,15 @@ for _ in $(seq 50); do curl -fsS "$CDN/" >/dev/null 2>&1 && break; sleep 0.1; do
 
 run() {   # <label> <command...>
     local n="$1" rc; shift
-    rm -rf "$T/packs" "$T/repo/.zz-art"
+    rm -rf "$T/packs" "$T/repo/.zz-art" "$T/repo/.zz-old"
     "$@" >"$T/out" 2>&1; rc=$?
     ok "$n: exit 0 ($rc)" "$rc"
     grep -qx 'dev-latest o/zz-dev 1.0.0 -> 1.0.1-dev.2 (unpinned, lock untouched)' "$T/out"; ok "$n: dev-latest line" $?
-    [ "$(grep -c '^dev-latest ' "$T/out")" = 1 ]; ok "$n: only the -dev pack is replaced" $?
+    [ "$(grep -c '^dev-latest ' "$T/out")" = 2 ]; ok "$n: only the -dev pack and the newer -dev store are replaced" $?
     grep -q ' dev-latest$' "$T/packs/o/zz-dev/1.0.1-dev.2/.gs-pack"; ok "$n: dev version mirrored and stamped" $?
     [ -d "$T/packs/o/zz-rel/1.0.0" ] && [ ! -e "$T/packs/o/zz-rel/1.0.1" ]; ok "$n: a non-dev latest keeps the pin" $?
-    grep -q ' 1\.0\.0 ' "$T/repo/.zz-art/.gs-pack"; ok "$n: a store keeps the pin" $?
+    grep -q ' 1\.0\.1-dev\.2 ' "$T/repo/.zz-art/.gs-pack"; ok "$n: a store takes a newer -dev" $?
+    grep -q ' 1\.0\.0 ' "$T/repo/.zz-old/.gs-pack"; ok "$n: a store never steps back" $?
     cmp -s "$L" "$T/lock.orig"; ok "$n: lock not written" $?
     rm -rf "$T/packs"
     GS_CDN_PIN=1 "$@" >"$T/out" 2>&1; rc=$?
