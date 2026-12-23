@@ -90,7 +90,7 @@ You need no server and no downloads. Every game plays offline when no dedicated 
 
 To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed.
 
-While running (`--play`) or exporting, `maps/imported`, `maps/imported_dm`, `maps/dev`, `worlds` and `worlds_dm` (the map packs, present only after `--with-maps`) are renamed out of the way so Godot's import does not scan hundreds of maps; they are restored afterwards, even if the run or export fails. Pass `--import-maps` (`-ImportMaps`) or set `GS_IMPORT_MAPS=1` to import them too.
+Maps from external map packs stay out of every game's import and export (`--play`, `--export`, `--import`): every folder a game's `.gitignore` links from a `*-maps` repo with `# bootstrap-link:`, plus `maps/imported`, `maps/imported_dm`, `maps/dev`, `worlds` and `worlds_dm`, is renamed out of the way and restored afterwards, even on failure. `--play` restores them before the game starts, except in games that fetch their maps themselves. A new map pack needs only its `bootstrap-link` line. Pass `--import-maps` (`-ImportMaps`) or set `GS_IMPORT_MAPS=1` to import them too.
 
 ### Fetching single maps
 

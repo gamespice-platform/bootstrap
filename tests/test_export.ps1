@@ -11,7 +11,7 @@ foreach ($e in $errors) { Write-Host "  $($e.Extent.StartLineNumber): $($e.Messa
 foreach ($p in 'Export', 'PlayExport', 'PlayArgs') {
     Check "param -$p exists" ([bool]($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $p }))
 }
-$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Update-ExportFilters', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
+$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Update-ExportFilters', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Get-MapPackLinks', 'Get-MapFolders', 'Test-MapsFetchedAtRuntime', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
 $funcs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)
 foreach ($w in $wanted) {
     $f = $funcs | Where-Object { $_.Name -eq $w } | Select-Object -First 1
@@ -166,6 +166,20 @@ $env:GS_IMPORT_MAPS = '1'
 Hide-MapFolders $mg
 Check 'maps visible: GS_IMPORT_MAPS=1 hides nothing' (@(Get-ChildItem (Join-Path $mg 'maps') -Directory).Count -eq 2)
 $env:GS_IMPORT_MAPS = ''
+
+# Every game's map-pack links are hidden, from its .gitignore alone; other links are not.
+$zz = Join-Path $env:T 'game-zz'
+'maps/custom', 'world', 'props', '.stores' | ForEach-Object { New-Item -ItemType Directory -Force -Path (Join-Path $zz $_) | Out-Null }
+$script:lazyMapRepos = @('fc-dm-maps')
+Set-Content -Path (Join-Path $zz '.gitignore') -Value '# bootstrap-link: zz-maps/maps ci', '/maps', '# bootstrap-link: zz-maps/world', '/world/', '# bootstrap-link: zz-maps/.stores', '/.stores', '# bootstrap-link: gs-props/props', '/props'
+Hide-MapFolders $zz
+Check 'map packs: linked folders are hidden' (-not (Test-Path (Join-Path $zz 'maps')) -and -not (Test-Path (Join-Path $zz 'world')))
+Check 'map packs: other folders stay' ((Test-Path (Join-Path $zz 'props')) -and (Test-PathOrLink (Join-Path $zz '.stores')))
+Restore-MapFolders $zz
+Check 'map packs: and come back' ((Test-Path (Join-Path $zz 'maps/custom')) -and (Test-Path (Join-Path $zz 'world')))
+Check 'map packs: a game without a runtime fetch needs them to run' (-not (Test-MapsFetchedAtRuntime $zz))
+Set-Content -Path (Join-Path $zz '.gitignore') -Value '# bootstrap-link: fc-dm-maps/maps', '/maps/imported_dm'
+Check 'map packs: a game with only lazy packs runs without them' (Test-MapsFetchedAtRuntime $zz)
 
 # Export-GameRun stamps the export: the .natives-* dot-file never reaches a pack, so natives_id.json and build_id.json carry gs-sim.
 function Warn ($n, $m) { $script:warned += $m }

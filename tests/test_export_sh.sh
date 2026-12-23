@@ -230,7 +230,32 @@ check 'maps visible: and for the export' '[ "$(grep "^export" "$FAKELOG")" = "ex
 mkdir -p "$PROJECTS_DIR/game-fatal-contact"; : > "$FAKELOG"
 export_game fatal-contact >/dev/null 2>&1
 check 'maps hidden: a game with no map folders exports' '[ -s "$PROJECTS_DIR/game-fatal-contact/build/linux/game-fatal-contact.x86_64" ] && [ ! -e "$PROJECTS_DIR/game-fatal-contact/maps" ]'
-check 'docs name GS_IMPORT_MAPS' 'grep -q GS_IMPORT_MAPS "$H/README.md" "$H"/docs/*.md'
+# Every game's map-pack links are hidden, from its .gitignore alone; other links are not.
+LAZY_MAP_REPOS="fc-dm-maps fc-surf-dm-maps"
+P="$PROJECTS_DIR/mg-pong"; rm -rf "$P/maps" "$P/build"
+mkdir -p "$P/maps" "$P/world" "$P/houses/lam_a" "$P/houses/mine" "$P/props" "$P/.stores"
+printf '%s\r\n' '# bootstrap-link: zz-maps/maps/custom ci' '/maps/custom/' '# bootstrap-link: zz-maps/world' '/world' \
+    '# bootstrap-link: lam-maps/houses/lam_a' '/houses/lam_a' '# bootstrap-link: zz-maps/.stores' '/.stores' \
+    '# bootstrap-link: gs-props/props' '/props' > "$P/.gitignore"
+mkdir -p "$P/maps/custom"
+check 'map packs: folders come from .gitignore' '[ "$(map_folders "$P" | grep -cxF -e maps/custom -e world -e houses/lam_a)" = 3 ] && ! map_folders "$P" | grep -qE "props|stores|mine"'
+GS_IMPORT_MAPS= hide_map_folders "$P" 2>/dev/null
+check 'map packs: linked folders are hidden' '[ ! -e "$P/world" ] && [ ! -e "$P/maps/custom" ] && [ ! -e "$P/houses/lam_a" ]'
+check 'map packs: other folders stay' '[ -d "$P/houses/mine" ] && [ -d "$P/props" ] && [ -d "$P/.stores" ]'
+restore_map_folders "$P"
+check 'map packs: and come back' '[ -d "$P/world" ] && [ -d "$P/maps/custom" ] && [ -d "$P/houses/lam_a" ]'
+check 'map packs: a game without a runtime fetch needs them to run' '! maps_fetched_at_runtime "$P"'
+printf '%s\n' '# bootstrap-link: fc-dm-maps/maps ci' '/maps/imported_dm' > "$T/gi"; mkdir -p "$T/lazy"; cp "$T/gi" "$T/lazy/.gitignore"
+check 'map packs: a game with only lazy packs runs without them' 'maps_fetched_at_runtime "$T/lazy"'
+# --import (run_import) hides them too, and puts them back.
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = --path ] && { ls "$2" | tr "\\n" " " >> "$FAKELOG"; }; shift; done\n' > "$T/lsgodot"; chmod +x "$T/lsgodot"
+: > "$P/project.godot"; : > "$FAKELOG"
+eval "$(sed -n '/^run_import() {/,/^}/p' "$H/bootstrap.sh")"
+( find_godot() { echo "$T/lsgodot"; }; games() { echo mg-pong; }; ONLY=(); JOBS=1; SELF_DIR="$H"; fail=0; GS_IMPORT_MAPS= run_import >/dev/null 2>&1 )
+check 'map packs: --import does not see them' 'grep -q maps "$FAKELOG" && ! grep -qw world "$FAKELOG"'
+check 'map packs: --import puts them back' '[ -d "$P/world" ] && [ -d "$P/maps/custom" ]'
+
+check 'docs name GS_IMPORT_MAPS\' 'grep -q GS_IMPORT_MAPS "$H/README.md" "$H"/docs/*.md'
 
 echo "test_export (sh): $pass passed, $fail failed"
 [ "$fail" = 0 ]

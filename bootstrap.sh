@@ -1490,10 +1490,10 @@ play_game() {
     # game started straight after a pull has the new models' .glb and .import files and no
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds.
-    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev, worlds, worlds_dm: GBs, ~190 maps)
-    # are hidden from the import and the run, as --export does: the game fetches a map from the
-    # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
-    # put back when the game exits. --import-maps (or GS_IMPORT_MAPS=1) leaves them in.
+    # Map-pack folders (map_folders: GBs, hundreds of maps) are hidden from the import, as
+    # --export does; scanning them made a first import last 20+ minutes. A game that fetches its
+    # maps itself keeps them hidden for the run; every other game gets them back before it
+    # starts. --import-maps (or GS_IMPORT_MAPS=1) leaves them in.
     # A subshell, so the trap restores them on every way out; no exec for the same reason.
     local dir="$PROJECTS_DIR/$proj"
     (
@@ -1503,6 +1503,7 @@ play_game() {
         cap=(); command -v timeout >/dev/null && cap=(timeout 900)
         ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" --import >/dev/null 2>&1 \
             || echo "${YLW}the import pass failed; playing anyway${OFF}" >&2
+        maps_fetched_at_runtime "$dir" || restore_map_folders "$dir"
 
         # --offline is what the clients that have a networked mode read to skip it;
         # the ones that do not have one ignore an unknown user argument. Either way
@@ -1867,7 +1868,7 @@ bundle_runtime_natives() {
     done <<< "$(export_runtime_natives "$dir" "$os")"
 }
 
-# The delivered map folders stay out of the export's import. exclude_filter only keeps them
+# Map-pack folders stay out of the export's import, in every game. exclude_filter only keeps them
 # out of the pck: Godot still scans and imports every texture, lightmap and model under
 # res://maps/imported, res://maps/imported_dm, res://worlds and res://worlds_dm (~190 maps), which made a first
 # import last 15+ minutes for a build that never ships them. So for the import and the export
@@ -1876,10 +1877,31 @@ bundle_runtime_natives() {
 # export worked or not. GS_IMPORT_MAPS=1 leaves them visible (the import then covers the
 # maps); a game run from source never goes through here.
 MAP_FOLDERS=(maps/imported maps/imported_dm maps/dev worlds worlds_dm)
+# A project's map-pack links: "<source repo> <path>" for every `# bootstrap-link:` line of its
+# .gitignore that points into a *-maps repo (the rule gs-ci's package-native.sh uses for native
+# builds). Dot-folders (.stores) are left out: Godot never scans them.
+map_pack_links() {
+    [ -f "$1/.gitignore" ] || return 0
+    awk '{sub(/\r$/, "")} /^# bootstrap-link: /{src=$3; next}
+        src ~ /^[^\/]*maps[^\/]*\// && /^\//{p=$0; sub(/^\//, "", p); sub(/\/$/, "", p)
+            if (p != "" && p !~ /(^|\/)\./) {split(src, r, "/"); print r[1], p}}
+        {src=""}' "$1/.gitignore"
+}
+# Every folder kept out of a project's import: the fixed ones plus its map-pack links.
+# Sorted, so a parent is hidden (and restored) before anything inside it.
+map_folders() { { printf '%s\n' "${MAP_FOLDERS[@]}"; map_pack_links "$1" | cut -d' ' -f2-; } | LC_ALL=C sort -u; }
+# True when every map pack a project links is one the game fetches itself when a map is picked.
+maps_fetched_at_runtime() {
+    local repo _ any=1
+    while read -r repo _; do
+        case " $LAZY_MAP_REPOS " in *" $repo "*) any=0 ;; *) return 1 ;; esac
+    done < <(map_pack_links "$1")
+    return $any
+}
 hide_map_folders() {
     local dir="$1" f d h
     [ "${GS_IMPORT_MAPS:-}" = 1 ] && return 0
-    for f in "${MAP_FOLDERS[@]}"; do
+    while IFS= read -r f; do
         d="$dir/$f"; h="$(dirname "$d")/.$(basename "$d").gs-export-hidden"
         # A crashed earlier export left it hidden: put it back first.
         if { [ -e "$h" ] || [ -L "$h" ]; } && ! [ -e "$d" ] && ! [ -L "$d" ]; then mv -- "$h" "$d"; fi
@@ -1887,17 +1909,17 @@ hide_map_folders() {
             if [ -e "$h" ] || [ -L "$h" ]; then echo "${YLW}$h exists beside $d; leaving $d visible to the import${OFF}" >&2
             else mv -- "$d" "$h" && echo "${DIM}$f is hidden from the import and export (GS_IMPORT_MAPS=1 keeps it)${OFF}" >&2; fi
         fi
-    done
+    done < <(map_folders "$dir")
 }
 restore_map_folders() {
     local dir="$1" f d h
-    for f in "${MAP_FOLDERS[@]}"; do
+    while IFS= read -r f; do
         d="$dir/$f"; h="$(dirname "$d")/.$(basename "$d").gs-export-hidden"
         if [ -e "$h" ] || [ -L "$h" ]; then
             if [ -e "$d" ] || [ -L "$d" ]; then echo "${YLW}$d is back already; $h stays${OFF}" >&2
             else mv -- "$h" "$d"; fi
         fi
-    done
+    done < <(map_folders "$dir")
 }
 
 # A pre-rename dot_* library or folder (dot_sim, dot_net_native/) is never part of a new build.
@@ -2249,7 +2271,13 @@ run_import() {
     # Games only, whatever else the selection holds; no selection means every game.
     local bin; bin="$(find_godot)" || { echo "${RED}Godot not found. Run ./bootstrap.sh --get-godot, or set GODOT=/path/to/godot.${OFF}" >&2; exit 3; }
     mapfile -t _g < <(if [ ${#ONLY[@]} -gt 0 ]; then printf '%s\n' "${ONLY[@]}" | grep -xFf <(games); else games; fi)
-    "$SELF_DIR/tools/import-all.sh" -j "$JOBS" "$PROJECTS_DIR" "$bin" "${_g[@]}" || fail=1
+    [ ${#_g[@]} -gt 0 ] || mapfile -t _g < <(games)
+    # Map packs stay out of this import too; the subshell's trap puts them back on every way out.
+    (
+        trap 'for p in "${_g[@]}"; do restore_map_folders "$PROJECTS_DIR/$p"; done' EXIT; trap 'exit 130' INT TERM
+        for p in "${_g[@]}"; do hide_map_folders "$PROJECTS_DIR/$p"; done
+        "$SELF_DIR/tools/import-all.sh" -j "$JOBS" "$PROJECTS_DIR" "$bin" "${_g[@]}"
+    ) || fail=1
 }
 
 # Runs first so the rest of this run, including --import, finds it.

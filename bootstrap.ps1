@@ -1700,15 +1700,16 @@ function Play-Game ($want) {
     # imported scene: on 2026-10-13 every person in three games was a fallback capsule for
     # exactly that. A pass over an up-to-date cache takes seconds. Piping to Out-Null makes
     # PowerShell wait for the GUI-subsystem executable to exit.
-    # The delivered map folders (maps/imported, maps/imported_dm, maps/dev, worlds, worlds_dm: GBs, ~190 maps)
-    # are hidden from the import and the run, as -Export does: the game fetches a map from the
-    # CDN when it is picked, and scanning them made a first import last 20+ minutes. They are
-    # put back when the game exits. -ImportMaps (or $env:GS_IMPORT_MAPS = '1') leaves them in.
+    # Map-pack folders (Get-MapFolders: GBs, hundreds of maps) are hidden from the import, as
+    # -Export does; scanning them made a first import last 20+ minutes. A game that fetches its
+    # maps itself keeps them hidden for the run; every other game gets them back before it
+    # starts. -ImportMaps (or $env:GS_IMPORT_MAPS = '1') leaves them in.
     try {
         Hide-MapFolders $dir
         Write-Host "importing $proj" -ForegroundColor Cyan
         & $bin --headless --path $dir --import 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { Write-Host 'the import pass failed; playing anyway' -ForegroundColor Yellow }
+        if (-not (Test-MapsFetchedAtRuntime $dir)) { Restore-MapFolders $dir }
 
         # --offline is what the clients that have a networked mode read to skip it;
         # the ones that do not have one ignore an unknown user argument. Either way
@@ -1995,7 +1996,7 @@ function Get-ExportPlayArgs ($extra, $proj = 'game-fatal-contact') {
 }
 
 # Export one game as a release build into <game>\build\windows. Returns $true or $false.
-# The delivered map folders stay out of the export's import. exclude_filter only keeps them
+# Map-pack folders stay out of the export's import, in every game. exclude_filter only keeps them
 # out of the pck: Godot still scans and imports every texture, lightmap and model under
 # res://maps/imported, res://maps/imported_dm, res://worlds and res://worlds_dm (~190 maps), which made a first
 # import last 15+ minutes for a build that never ships them. So for the import and the export
@@ -2007,10 +2008,36 @@ function Get-MapHiddenPath ($dir, $f) {
     $d = Join-Path $dir $f
     Join-Path (Split-Path $d -Parent) ('.' + (Split-Path $d -Leaf) + '.gs-export-hidden')
 }
+# A project's map-pack links: every `# bootstrap-link:` line of its .gitignore that points into a
+# *-maps repo (the rule gs-ci's package-native.sh uses for native builds). Dot-folders are left
+# out: Godot never scans them.
+function Get-MapPackLinks ($dir) {
+    $gi = Join-Path $dir '.gitignore'
+    if (-not (Test-Path -LiteralPath $gi)) { return }
+    $repo = $null
+    foreach ($line in Get-Content -LiteralPath $gi) {
+        if ($line -match '^# bootstrap-link: ([^/\s]*maps[^/\s]*)/') { $repo = $Matches[1]; continue }
+        if ($repo -and $line -match '^/(.+?)/?\s*$') {
+            $path = $Matches[1]
+            if ($path -notmatch '(^|/)\.') { [pscustomobject]@{ Repo = $repo; Path = $path } }
+        }
+        $repo = $null
+    }
+}
+# Every folder kept out of a project's import: the fixed ones plus its map-pack links.
+# Sorted, so a parent is hidden (and restored) before anything inside it.
+function Get-MapFolders ($dir) {
+    @(@($script:mapFolders) + @(Get-MapPackLinks $dir | ForEach-Object { $_.Path }) | Sort-Object -Unique)
+}
+# True when every map pack a project links is one the game fetches itself when a map is picked.
+function Test-MapsFetchedAtRuntime ($dir) {
+    $links = @(Get-MapPackLinks $dir)
+    ($links.Count -gt 0) -and (@($links | Where-Object { $script:lazyMapRepos -notcontains $_.Repo }).Count -eq 0)
+}
 function Test-PathOrLink ($p) { [bool](Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue) }
 function Hide-MapFolders ($dir) {
     if ($env:GS_IMPORT_MAPS -eq '1') { return }
-    foreach ($f in $script:mapFolders) {
+    foreach ($f in Get-MapFolders $dir) {
         $d = Join-Path $dir $f; $h = Get-MapHiddenPath $dir $f
         # A crashed earlier export left it hidden: put it back first.
         if ((Test-PathOrLink $h) -and -not (Test-PathOrLink $d)) { Move-Item -LiteralPath $h -Destination $d }
@@ -2022,7 +2049,7 @@ function Hide-MapFolders ($dir) {
     }
 }
 function Restore-MapFolders ($dir) {
-    foreach ($f in $script:mapFolders) {
+    foreach ($f in Get-MapFolders $dir) {
         $d = Join-Path $dir $f; $h = Get-MapHiddenPath $dir $f
         if (Test-PathOrLink $h) {
             if (Test-PathOrLink $d) { Say 'export' "$d is back already; $h stays" }
@@ -2436,8 +2463,15 @@ function Invoke-Import {
     # Games only, whatever else the selection holds; no selection means every game.
     $gameNames = @(Get-Games | ForEach-Object { $_.Name })
     $names = if ($script:selection.Count -gt 0) { @($script:selection | Where-Object { $gameNames -contains $_ }) } else { $gameNames }
-    & (Join-Path $PSScriptRoot 'tools\import-all.ps1') -ProjectsDir $projectsDir -Godot $bin -Names $names -Jobs $Jobs
-    if ($LASTEXITCODE -ne 0) { $script:failed = $true }
+    if ($names.Count -eq 0) { $names = $gameNames }
+    # Map packs stay out of this import too; finally puts them back on every way out.
+    $dirs = @($names | ForEach-Object { Join-Path $projectsDir $_ })
+    try {
+        foreach ($d in $dirs) { Hide-MapFolders $d }
+        & (Join-Path $PSScriptRoot 'tools\import-all.ps1') -ProjectsDir $projectsDir -Godot $bin -Names $names -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { $script:failed = $true }
+    }
+    finally { foreach ($d in $dirs) { Restore-MapFolders $d } }
 }
 
 if ($Plan)        { Show-Plan; exit 0 }
