@@ -2758,8 +2758,20 @@ mode=$1 project=$2 guard=$3 waits=$4 limit=$5; shift 5
 cd ~/gpu || exit 3
 if [ "$guard" = 1 ] && person_here; then exit 75; fi
 flock -n .gate true || { echo "BUSY a GPU job is waiting"; exit 75; }
+# shot_est <all|run>: seconds this capture will hold the box: its last render here (180 when unknown), and before it the import, about
+# 10 min for a copy that has none yet. Every capture used to count as 180 s, so one with a 15 min first import took the suites'
+# five-minute turn and kept a benchmark past its deadline waiting (staging02, 2026-12-23). GPU_SHOT_EST_S sets it by hand.
+shot_est() {
+	local r=
+	[ -z "${GPU_SHOT_EST_S:-}" ] || { echo "$GPU_SHOT_EST_S"; return; }
+	read -r r 2>/dev/null < "$HOME/gpu/shot/$project.took"; case $r in ''|*[!0-9]*) r=180 ;; esac
+	if [ "$1" = run ]; then :
+	elif [ -n "$(ls -A "$HOME/gpu/shot/$project/.godot/imported" 2>/dev/null | head -1)" ]; then r=$((r + 60))
+	else r=$((r + ${GPU_SHOT_IMPORT_EST_S:-600})); fi
+	echo "$r"
+}
 # After the probe the copy is made, so the run itself is refused only when a GPU job is past its deadline (plan_due).
-{ [ "$mode" != probe ] && ! plan_late; } || plan_fits "${GPU_SHOT_EST_S:-180}" || { echo "BUSY planned for a GPU job"; exit 75; }
+{ [ "$mode" != probe ] && ! plan_late; } || plan_fits "$(shot_est all)" || { echo "BUSY planned for a GPU job"; exit 75; }
 exec 9>>.lock
 flock -s -w "$waits" 9 || { echo "BUSY a GPU job is running"; exit 75; }
 slot=
@@ -2780,7 +2792,7 @@ if [ "$mode" = probe ]; then
 	[ -e "shot/$project.stamp" ] && touch "shot/$project.stamp"
 	echo OK; exit 0
 fi
-trap plan_unnote EXIT; plan_note "${GPU_SHOT_EST_S:-180}"
+trap plan_unnote EXIT; plan_note "$(shot_est all)"
 mkdir -p shot shot-shim
 exec 8>>"shot/$project.lock"
 flock -w "$waits" 8 || { echo "BUSY $project is already being shot here"; exit 75; }
@@ -2838,10 +2850,14 @@ if [ -f "$ccache" ] && { grep -q 'class": &"Dot' "$ccache" || [ -n "$(find -L ad
 fi
 import_heal .godot/imported >/dev/null
 nice -n 5 timeout 900 "$HOME/gpu/bin/godot" --headless --path . --import >/dev/null 2>&1 </dev/null 8>&- 9>&- {f}>&-
+# Import and render are two stretches: a GPU job that waits goes in between them (share_take).
+share_park; share_take "$(shot_est run)" "shot $project"
 touch ../"$project".stamp
 sleep 1
+t0=$(date +%s)
 timeout -k 15 "$limit" "$@" </dev/null 8>&- 9>&- {f}>&-
 rc=$?
+case $rc in 0|124|137) echo $(($(date +%s) - t0)) > ../"$project".took ;; esac
 find . -newer ../"$project".stamp -name '*.png' -not -path './.godot/*' > ../"$project".files
 echo "__GPU_SHOT_RC=$rc"
 EOF

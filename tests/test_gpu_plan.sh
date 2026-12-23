@@ -53,6 +53,30 @@ expect "a beside run gives up after its wait" 197 "$(shared 10 k cpu 'echo no' 1
 wait $ex
 expect "suites start again after it" ADMITTED "$(offer 900)"
 
+# A capture says how long it really takes, and lets a GPU job in between import and render (2026-12-23: a first import of 9+ min,
+# planned as 180 s, started in the turn after a benchmark and kept the next one waiting 30 min).
+reset; date +%s > "$home/gpu/quiet.end"; mkdir -p "$home/gpu/shot/proj/.godot/imported"
+( HOME=$home GPU_FAIR_T0=$(($(date +%s) - 1500)) bash -c ". '$guard'; plan_excl true" >/dev/null 2>&1 5>&- ) & ex=$!
+exec 5>>"$home/gpu/.lock"; flock -s 5; until_ '[ -n "$(ls "$home/gpu/.waiters" 2>/dev/null)" ]'
+date +%s > "$home/gpu/quiet.end"
+expect "past the deadline a first import is not a five-minute job" "BUSY planned" "$(frame probe)"
+touch "$home/gpu/shot/proj/.godot/imported/x"
+expect "an imported copy with a short render is" ADMITTED "$(frame probe)"
+echo 500 > "$home/gpu/shot/proj.took"
+expect "one that last rendered 500 s is not" "BUSY planned" "$(frame probe)"
+exec 5>&-; wait $ex
+reset; mkdir -p "$home/gpu/bin" "$home/gpu/shot/proj"
+body REMOTE_SHOT | cat "$guard" - > "$home/full.sh"
+printf '#!/bin/sh\necho import >> "$HOME/order"; sleep 4\n' > "$home/gpu/bin/godot"; chmod +x "$home/gpu/bin/godot"
+HOME=$home timeout 60 bash "$home/full.sh" run proj 0 5 60 sh -c "echo render >> '$home/order'; sleep 2" > "$home/shot.out" 2>&1 & sh=$!
+until_ 'grep -qs import "$home/order"'
+( HOME=$home GPU_FAIR_T0=$(($(date +%s) - 1500)) timeout 40 bash -c ". '$guard'; plan_excl sh -c 'echo gpu >> $home/order'" >/dev/null 2>&1 ) & ex=$!
+wait $sh; wait $ex
+expect "the GPU job goes between import and render" "import gpu render" "$(tr '\n' ' ' < "$home/order")"
+expect "the capture still ends well" "__GPU_SHOT_RC=0" "$(tail -1 "$home/shot.out")"
+expect "its render time is kept" yes "$([ "$(cat "$home/gpu/shot/proj.took")" -ge 2 ] && echo yes)"
+expect "and no record or waiter stays behind" "0" "$(ls "$home/gpu/.running" "$home/gpu/.waiters" | grep -c '[0-9]$')"
+
 # Giving up, dead ssh, overruns.
 reset
 shared 5000 import.a prep "sleep 5" & sh=$!
