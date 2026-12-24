@@ -12,7 +12,8 @@
         .\bootstrap.ps1 -List           what can be played
         .\bootstrap.ps1 -Play fc     play one, offline, no server needed
         .\bootstrap.ps1 -Export fc   build a RELEASE executable of any game into <game>\build\windows (a game with no export_presets gets a default preset; downloads the matching export template into .godot-bin, checksum-verified)
-        .\bootstrap.ps1 -StartMenu fc        the client's start menu for a game, built from your checkouts (untagged work included)
+        .\bootstrap.ps1 -StartMenu fc        the start menu of a game, run from your checkouts: Play Solo and Self-Host start your local game (untagged work included)
+        .\bootstrap.ps1 -StartMenuShell fc   the web client's menu (gs-server-deploy); Play Solo there downloads the PUBLISHED game
         .\bootstrap.ps1 -PlayExport fc [-PlayArgs '+bot_quota 16 --map dm_atrium']   start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); -PlayArgs go to the game and win; -Export with it rebuilds first
         .\bootstrap.ps1 -PlayExport fc -DebugBuild                    the same as a DEBUG build in build\windows-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers)
         .\bootstrap.ps1 -Links -Copy    copy the addons instead of linking them
@@ -131,6 +132,7 @@ param(
     [string]$Play,
     [string]$Export,
     [string]$StartMenu,
+    [string]$StartMenuShell,
     [string[]]$MapGet = @(),
     [string]$MapVersion = '',
     [string]$PlayExport,
@@ -1675,7 +1677,7 @@ function List-Games {
     Write-Host '  .\bootstrap.ps1 -Play <name>'
 }
 
-function Play-Game ($want) {
+function Play-Game ($want, $scene = '') {
     # game-<x> or mg-<x>; the short form tries each prefix.
     $proj = $want
     foreach ($c in @($want, "game-$want", "mg-$want", (Get-AliasTarget $want))) {
@@ -1690,6 +1692,11 @@ function Play-Game ($want) {
     $dir = Join-Path $projectsDir $proj
     if (-not (Test-Path $dir)) {
         Write-Host "$proj is not cloned yet. Run .\bootstrap.ps1 first." -ForegroundColor Red
+        exit 2
+    }
+
+    if ($scene -and (-not (Test-Path (Join-Path $dir $scene.Substring(6))) -or -not (Test-Path (Join-Path $dir 'game\start.json')))) {
+        Write-Host "$proj has no start menu yet. Run .\bootstrap.ps1 -Only $proj first." -ForegroundColor Red
         exit 2
     }
 
@@ -1715,6 +1722,13 @@ function Play-Game ($want) {
         if ($LASTEXITCODE -ne 0) { Write-Host 'the import pass failed; playing anyway' -ForegroundColor Yellow }
         if (-not (Test-MapsFetchedAtRuntime $dir)) { Restore-MapFolders $dir }
 
+        # The game's own start menu (-StartMenu). No user argument: gs_native_start.gd takes any as "skip the menu".
+        if ($scene) {
+            Write-Host "$bin --path $dir $scene" -ForegroundColor Cyan
+            & $bin --path $dir $scene | Out-Default
+            return
+        }
+
         # --offline is what the clients that have a networked mode read to skip it;
         # the ones that do not have one ignore an unknown user argument. Either way
         # this needs no server, no GameSpice Cloud and no downloads.
@@ -1724,7 +1738,11 @@ function Play-Game ($want) {
     finally { Restore-MapFolders $dir }
 }
 
-# --- The client's start menu (-StartMenu) -----------------------------------
+# -StartMenu <game>: the scene a game's native build opens with, run in the game's own project, so the
+# menu and the match that Play Solo or Self-Host starts all come from the checkouts on disk.
+$script:startScene = 'res://addons/gs_menu/launch/gs_native_start.tscn'
+
+# --- The web client's start menu (-StartMenuShell) --------------------------
 
 # gs-server-deploy's shell pins its addons by tag (addons.lock), so -Play (which runs a game
 # project) never shows untagged start-menu work. This runs the shell from a view of it under
@@ -2545,7 +2563,8 @@ if ($Plan)        { Show-Plan; exit 0 }
 # Runs first so the rest of this run, including -Import, finds it.
 if ($GetGodot)    { if (-not (Get-GodotLatest)) { $script:failed = $true } }
 if ($Play)        { Play-Game $Play; exit 0 }
-if ($StartMenu)   { Start-Menu $StartMenu; exit 0 }
+if ($StartMenu)   { Play-Game $StartMenu $script:startScene; exit 0 }
+if ($StartMenuShell) { Start-Menu $StartMenuShell; exit 0 }
 if ($mapGetAsked) { if (-not (Invoke-MapGet @($script:mapSpecs))) { exit 1 }; exit 0 }
 if ($Export)      { if (-not (Export-Game $Export)) { exit 1 }; if (-not $PlayExport) { exit 0 } }
 if ($PlayExport)  { Play-Export $PlayExport; exit 0 }

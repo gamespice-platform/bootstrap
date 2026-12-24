@@ -12,7 +12,8 @@
 #   ./bootstrap.sh --list          what can be played
 #   ./bootstrap.sh --play fc    play one, offline, no server needed
 #   ./bootstrap.sh --export fc  build a RELEASE executable of any game into <game>/build/linux (a game with no export_presets gets a default preset; downloads the matching export template once, checksum-verified)
-#   ./bootstrap.sh --start-menu fc [args]  the client's start menu for a game, built from your checkouts (untagged work included)
+#   ./bootstrap.sh --start-menu fc      the start menu of a game, run from your checkouts: Play Solo and Self-Host start your local game (untagged work included)
+#   ./bootstrap.sh --start-menu-shell [game] [args]  the web client's menu (gs-server-deploy); Play Solo there downloads the PUBLISHED game, so untagged game changes do not show
 #   ./bootstrap.sh --play-export fc [args]  start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); args after the name go to the game and win (+bot_quota 16 --map dm_atrium)
 #   ./bootstrap.sh --debug-build --play-export <game>  the same as a DEBUG build in <game>/build/linux-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers)
 #   ./bootstrap.sh --links --copy  copy the addons instead of linking them
@@ -1498,6 +1499,10 @@ play_game() {
     # starts. --import-maps (or GS_IMPORT_MAPS=1) leaves them in.
     # A subshell, so the trap restores them on every way out; no exec for the same reason.
     local dir="$PROJECTS_DIR/$proj"
+    if [ -n "${PLAY_SCENE:-}" ]; then
+        [ -f "$dir/${PLAY_SCENE#res://}" ] && [ -f "$dir/game/start.json" ] || {
+            echo "${RED}$proj has no start menu yet. Run ./bootstrap.sh --only $proj first.${OFF}" >&2; exit 2; }
+    fi
     (
         trap 'restore_map_folders "$dir"' EXIT; trap 'exit 130' INT TERM
         hide_map_folders "$dir"
@@ -1507,6 +1512,12 @@ play_game() {
             || echo "${YLW}the import pass failed; playing anyway${OFF}" >&2
         maps_fetched_at_runtime "$dir" || restore_map_folders "$dir"
 
+        if [ -n "${PLAY_SCENE:-}" ]; then
+            echo "${CYN}$bin --path $dir $PLAY_SCENE${OFF}"
+            "$bin" --path "$dir" "$PLAY_SCENE"
+            exit $?
+        fi
+
         # --offline is what the clients that have a networked mode read to skip it;
         # the ones that do not have one ignore an unknown user argument. Either way
         # this needs no server, no GameSpice Cloud and no downloads.
@@ -1515,7 +1526,18 @@ play_game() {
     )
 }
 
-# --- The client's start menu (--start-menu) ---------------------------------
+# --- A game's start menu (--start-menu) --------------------------------------
+# The scene a game's native build opens with, run in the game's own project: the menu, the maps, modes
+# and options, and the match that Play Solo or Self-Host starts all come from the checkouts on disk.
+# No user argument: gs_native_start.gd takes any as "skip the menu".
+START_SCENE='res://addons/gs_menu/launch/gs_native_start.tscn'
+
+game_start_menu() {
+    [ -n "${1:-}" ] || { echo "${RED}--start-menu needs a game, such as --start-menu fc (the web client's menu: --start-menu-shell)${OFF}" >&2; exit 2; }
+    PLAY_SCENE="$START_SCENE" play_game "$1"
+}
+
+# --- The web client's start menu (--start-menu-shell) ------------------------
 # gs-server-deploy's shell pins its addons by tag (addons.lock), so --play (which runs a game
 # project) and an installed shell never show untagged start-menu work. This runs the shell from
 # a view of it under $PROJECTS_DIR/.start-menu whose addons are the sibling checkouts as they
@@ -2149,7 +2171,7 @@ while [ $# -gt 0 ]; do
         --games=*)  games_raw="$games_raw,${1#--games=}" ;;
         --addons=*) addons_raw="$addons_raw,${1#--addons=}" ;;
         --play)    ARGS+=("$@"); break ;;   # its argument is a game, not a selection
-        --start-menu) ARGS+=("$@"); break ;;      # a game, then the client's own arguments
+        --start-menu|--start-menu-shell) ARGS+=("$@"); break ;;      # a game, then the client's own arguments
         --export|--play-export) ARGS+=("$@"); break ;;   # a game, then (for --play-export) the game's own arguments
         -*)        ARGS+=("$1") ;;
         sync)      ARGS+=("$1") ;;
@@ -2323,7 +2345,7 @@ plan() {
 [ "$PLAN" = "1" ] && { plan; exit 0; }
 
 case "$mode" in
-    --list|--play|--start-menu|--export|--play-export|--check|--status|--tools|--import|--get-godot) : ;;   # must not create anything
+    --list|--play|--start-menu|--start-menu-shell|--export|--play-export|--check|--status|--tools|--import|--get-godot) : ;;   # must not create anything
     *) mkdir -p "$PROJECTS_DIR" ;;
 esac
 
@@ -2377,6 +2399,9 @@ case "$mode" in
         play_game "${@:2}"
         ;;
     --start-menu)
+        game_start_menu "${2:-}"
+        ;;
+    --start-menu-shell)
         start_menu "${@:2}"
         ;;
     --map-get)
