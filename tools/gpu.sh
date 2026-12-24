@@ -235,18 +235,60 @@ PROBE_T="${GPU_PROBE_TIMEOUT:-25}"
 SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 RSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
 
-# Upload cap (owner 2026-11-09, uplink ~600 Mbit/s): rsyncs from this host are limited by flock slots per destination
-# host and class (2026-12-22: 2 slots shared by every host left 36 jobs behind two long full syncs). Bulk (pushes):
-# GPU_RSYNC_SLOTS (2) at GPU_RSYNC_BWLIMIT (7000) KiB/s each. Small (pulls of results): GPU_RSYNC_SMALL_SLOTS (2) at
-# GPU_RSYNC_SMALL_BWLIMIT (2000) KiB/s each, so a pull never waits behind a push. A large pull says GPU_RSYNC_CLASS=bulk.
-# Worst case with all three boxes full: 3 x (2 x 7000 + 2 x 2000) = 54000 KiB/s = ~440 Mbit/s; one box: ~150 Mbit/s.
-# GPU_RSYNC_SLOTS=0 disables the slot queue.
+# Upload cap (owner 2026-11-09, uplink ~600 Mbit/s): rsyncs from this host are limited by flock slots. Bulk (pushes):
+# GPU_RSYNC_BUDGET (6) slots at GPU_RSYNC_BWLIMIT (7000) KiB/s shared by EVERY destination (2026-12-23: per-host slots
+# left 11 tickets waiting for one box while the others' share sat idle). One destination holds at most
+# GPU_RSYNC_HOST_SLOTS (4); a slot stays free for every other box holding none, and a destination at its fair share
+# (budget / boxes) yields to one below it. All three values can only be lowered. Small (pulls of results):
+# GPU_RSYNC_SMALL_SLOTS (2) per destination at GPU_RSYNC_SMALL_BWLIMIT (2000) KiB/s, outside the budget, so a pull never
+# waits behind a push. A large pull says GPU_RSYNC_CLASS=bulk.
+# Worst case: 6 x 7000 + 3 boxes x 2 x 2000 = 54000 KiB/s = ~440 Mbit/s; pushes to one box: ~230 Mbit/s.
+# GPU_RSYNC_SLOTS=0 disables the slot queue; its other values are read only by jobs still running the per-host code.
 # Waits that heavy's wall-clock cap must not count (2026-12-01): when heavy started this job it set HEAVY_WAIT_FILE, and each
 # wait on someone else's work (the rsync slot queue, a sync lock, a box's exclusive/shared lock) appends "B <epoch>" when it
 # starts and "E <epoch>" when it ends. heavy subtracts the sum from the job's elapsed time. No file, no-op.
 wait_note() { [[ -n ${HEAVY_WAIT_FILE:-} ]] && printf '%s %s\n' "$1" "$(date +%s)" >> "$HEAVY_WAIT_FILE" 2>/dev/null; return 0; }
 
-# Fair queue (2026-11-11): every caller drops a ticket file (name = EPOCHREALTIME in microseconds, content = pid)
+# rsync_held <slot.lock>...: how many of these are locked by someone, in RSYNC_HELD.
+rsync_held() {
+	local f fd
+	RSYNC_HELD=0
+	for f in "$@"; do
+		{ exec {fd}<"$f"; } 2>/dev/null || continue
+		flock -n "$fd" || RSYNC_HELD=$((RSYNC_HELD + 1))
+		exec {fd}<&-
+	done
+}
+
+# rsync_may_push <queue root> <this host's bulk dir> <budget> <host slots>: whether one more push to this host fits the
+# budget shared by all hosts. Call with <root>/budget.lock held. It counts the slot locks themselves, so jobs still
+# running the per-host or one-queue code are counted too (they are not held back by it).
+rsync_may_push() {
+	local root=$1 mine=$2 budget=$3 max=$4 d f i held total my=0 hosts=0 idle=0 share live starving=0
+	local others=() holds=()
+	rsync_held "$root"/slot.*.lock; total=$RSYNC_HELD
+	for d in "$root"/h.*.bulk; do
+		rsync_held "$d"/slot.*.lock
+		total=$((total + RSYNC_HELD)); hosts=$((hosts + 1))
+		if [[ $d == "$mine" ]]; then my=$RSYNC_HELD; else others+=("$d"); holds+=("$RSYNC_HELD"); fi
+	done
+	(( total < budget && my < max )) || return 1
+	(( my > 0 )) || return 0
+	share=$(( budget / hosts )); (( share > 0 )) || share=1
+	for i in "${!others[@]}"; do
+		held=${holds[i]}
+		(( held > 0 )) || idle=$((idle + 1))
+		(( my >= share && held < share )) || continue
+		live=0
+		for f in "${others[i]}"/[0-9]*; do [[ -e $f && -d /proc/${f##*.} ]] && live=$((live + 1)); done
+		(( live <= held )) || starving=1
+	done
+	# Never reserve so much that a lone busy host gets less than its own limit (a queue dir left by a retired box).
+	(( idle <= budget - max )) || idle=$(( budget - max ))
+	(( !starving && budget - total - 1 >= idle ))
+}
+
+# Fair queue (2026-11-11): every caller drops a ticket file (name = EPOCHREALTIME in microseconds "." pid)
 # in GPU_RSYNC_DIR/h.<host>.<class>/ and may only take a slot once fewer than `slots` live tickets are ahead of it (FIFO), so ~40
 # polling jobs no longer race and a loser waits for tens of minutes. Tickets of dead pids are pruned by whoever
 # polls next. The wait is visible: a line on stderr when it starts and every GPU_RSYNC_NOTE_S (60) seconds,
@@ -260,8 +302,16 @@ rsync() {
 		if [[ $a =~ $re ]]; then host=${BASH_REMATCH[2]}; (( n < $# )) && class=small; break; fi
 	done
 	class=${GPU_RSYNC_CLASS:-$class}
+	local budget=0 mfd ok
 	if [[ $class == small ]] && (( slots > 0 )); then
 		slots=${GPU_RSYNC_SMALL_SLOTS:-2} bw=${GPU_RSYNC_SMALL_BWLIMIT:-2000}
+	elif (( slots > 0 )); then
+		# Clamped: no job's environment may raise what all pushes together can send.
+		budget=${GPU_RSYNC_BUDGET:-6} slots=${GPU_RSYNC_HOST_SLOTS:-4}
+		(( budget > 0 && budget <= 6 )) || budget=6
+		(( slots > 0 && slots <= 4 )) || slots=4
+		(( slots <= budget )) || slots=$budget
+		(( bw > 0 && bw <= 7000 )) || bw=7000
 	fi
 	local i fd rc t me f pos p noted=0 note=${GPU_RSYNC_NOTE_S:-60} t0=$SECONDS LC_COLLATE=C
 	if (( slots <= 0 )); then command rsync --bwlimit="$bw" "$@"; return; fi
@@ -274,6 +324,8 @@ rsync() {
 	# Shared by every user on this host (gamedev, christian, core): the slot locks are created world-writable and
 	# opened read-only (flock needs no write access), so a lock another user created no longer fails `exec >` and
 	# leaves the caller waiting forever (2026-11-15: "job errored on a /tmp rsync-queue file").
+	local root=${dir%/*}
+	(( !budget )) || [[ -e $root/budget.lock ]] || { ( umask 0; : > "$root/budget.lock" ) 2>/dev/null; }
 	for ((i = 1; i <= slots; i++)); do
 		[[ -e $dir/slot.$i.lock ]] || { ( umask 0; : > "$dir/slot.$i.lock" ) 2>/dev/null; }
 	done
@@ -282,28 +334,41 @@ rsync() {
 	while :; do
 		pos=0
 		if [[ -n $me ]]; then
-			for f in "$dir"/*; do
+			for f in "$dir"/[0-9]*; do
 				[[ -e $f ]] || continue
 				[[ $f == "$me" ]] && break
-				p=$(<"$f") 2>/dev/null
-				# A dead waiter's ticket never counts, even when the sticky dir keeps us from removing another user's file.
-				if [[ -n $p ]] && ! kill -0 "$p" 2>/dev/null; then rm -f "$f" 2>/dev/null; continue; fi
+				# The pid is in the name: an empty ticket (a full tmpfs, a killed writer) held a queue place for a day. /proc,
+				# not kill -0, which fails on another user's live job. A dead ticket we may not remove never counts.
+				p=${f##*.}
+				if [[ ! -d /proc/$p ]]; then rm -f "$f" 2>/dev/null; continue; fi
 				pos=$((pos + 1))
 			done
 		fi
 		if (( pos < slots )); then
-			for ((i = 1; i <= slots; i++)); do
-				{ exec {fd}<"$dir/slot.$i.lock"; } 2>/dev/null || continue
-				if flock -n "$fd"; then
-					wait_note E
-					(( noted )) && echo "gpu.sh: rsync slot for $host ($class) after $((SECONDS - t0)) s" >&2
-					command rsync --bwlimit="$bw" "$@"; rc=$?
-					exec {fd}>&-
-					[[ -n $me ]] && rm -f "$me"
-					return $rc
+			# Pushes: check the shared budget and take the slot under one mutex, so two jobs cannot both take the last one.
+			ok=1 mfd=
+			if (( budget )); then
+				ok=0
+				if { exec {mfd}<"$root/budget.lock"; } 2>/dev/null; then
+					flock -w 5 "$mfd" && rsync_may_push "$root" "$dir" "$budget" "$slots" && ok=1
 				fi
-				exec {fd}>&-
+			fi
+			fd=
+			# Highest first: the low slots are the only ones jobs on the per-host code try.
+			for ((i = slots; ok && i >= 1; i--)); do
+				{ exec {fd}<"$dir/slot.$i.lock"; } 2>/dev/null || { fd=; continue; }
+				flock -n "$fd" && break
+				exec {fd}>&-; fd=
 			done
+			[[ -z $mfd ]] || exec {mfd}<&-
+			if [[ -n $fd ]]; then
+				wait_note E
+				(( noted )) && echo "gpu.sh: rsync slot for $host ($class) after $((SECONDS - t0)) s" >&2
+				command rsync --bwlimit="$bw" "$@"; rc=$?
+				exec {fd}>&-
+				[[ -n $me ]] && rm -f "$me"
+				return $rc
+			fi
 		fi
 		if (( SECONDS - t0 >= nextnote )); then
 			echo "gpu.sh: waiting for an rsync slot for $host ($class), $pos ticket(s) ahead ($((SECONDS - t0)) s)" >&2
@@ -386,7 +451,8 @@ tree_id() { printf '%s:%s' "$(hostname)" "$(readlink -f "$1")"; }
 
 # tree_hash <dir> [<project-relative path left out of the copy>...]: a hash of what the copy to a box ships: every entry,
 # links followed as --copy-links does, with type, mode, size and mtime in ns (rsync's quick check, finer), plus the list of
-# left-out paths. .godot, .git and screenshots directories are left out as the copy leaves them out; anything the hash
+# left-out paths. *.import and *.uid files count by content and directories without size and mtime: every --import of a
+# shared addon rewrites them unchanged (2026-12-23: 1428 in 3 h), which re-queued the next job for an upload. .godot, .git and screenshots directories are left out as the copy leaves them out; anything the hash
 # covers beyond the copy can only cost a needless upload, never a stale tree.
 tree_hash() {
 	local d=${1%/} p pr=(); shift
@@ -395,6 +461,8 @@ tree_hash() {
 	{ printf 'x %s\n' "$@"
 	  printf 'id %s\n' "$(tree_id "$d")"
 	  ( cd "$d/" && LC_ALL=C find -L . \( -type d \( -name .godot -o -name .git -o -name screenshots \) "${pr[@]}" \) -prune \
+		-o -type d -printf 'd %m %P\n' \
+		-o -type f \( -name '*.import' -o -name '*.uid' \) -printf 'c %m %P\n' -exec md5sum {} + \
 		-o -printf '%y %m %s %T@ %P\n' 2>/dev/null ) | LC_ALL=C sort
 	} | md5sum | cut -c1-32
 }
