@@ -49,16 +49,20 @@ job wait 5 1 1
 expect "while it waits, others stop one below" "a real-time suite" "$(gate 0 run 1)"
 release; job room 40 0 2; job wait 40 0 2
 expect "waiting jobs do not count as running" 0 "$(HOME=$h bash -c '. "$HOME/guard.sh"; jobs_active')"
-sh_() { HOME=$h bash -c '. "$HOME/guard.sh"; jobs_short "$1" && echo short || echo fine' _ "$1"; }
-expect "a job 40 s short of room: no more offers" short "$(sh_ 25)"
+sh_() { HOME=$h GPU_FAKE_CPU=${2:-90} bash -c '. "$HOME/guard.sh"; jobs_short "$1" && echo short || echo fine' _ "$1"; }
+expect "a job 40 s short of room, CPU full: no more offers" short "$(sh_ 25)"
 expect "not yet at 60 s" fine "$(sh_ 60)"
+# 2026-12-24: a CPU-bound waiter holds the offers only while the measured CPU has no room (ph sawtoothed at 61%).
+expect "CPU has room again: the waiter does not hold offers" fine "$(sh_ 25 40)"
 # 2026-12-24: a job that waits for memory (needs 5 + reserve 4, 6 GB available) does not hold small offers for long; past 600 s it does.
 release; job room 40 0 5
 shm() { HOME=$h GPU_FAKE_AVAIL_GB=$1 bash -c '. "$HOME/guard.sh"; reserve=4; jobs_short 25 && echo short || echo fine'; }
 expect "a memory waiter lets offers pass while RAM is short" fine "$(shm 6)"
-expect "RAM enough for it: it is no memory waiter, offers hold" short "$(shm 9)"
+expect "RAM enough for it: it is no memory waiter, offers hold while CPU is full" short "$(GPU_FAKE_CPU=90 shm 9)"
 release; job room 700 0 5
 expect "a memory waiter past 600 s holds the offers again" short "$(shm 6)"
+release; job room 700 0 2
+expect "a CPU waiter past 600 s holds offers even with CPU room" short "$(sh_ 25 40)"
 release; echo "run 1 0 2 0" > "$h/gpu/.jobs/999999999"
 expect "a dead job's record does not count" 0 "$(HOME=$h bash -c '. "$HOME/guard.sh"; jobs_active')"
 [ -e "$h/gpu/.jobs/999999999" ] && bad "the dead record stayed" || ok "and is removed"
@@ -80,7 +84,7 @@ for i in {1..70}; do ( exec 3>>"$h/gpu/suite.$i.lock"; flock 3; exec sleep 300 )
 expect "ceiling 70: a safety limit" "BUSY all 70 suite slots" "$(offer 70)"
 expect "ceiling 0: seat 71" "START slot=71" "$(offer 0)"
 job room 60 0 2
-expect "staged jobs wait for room: no more offers" "BUSY adaptive: staged jobs already wait" "$(offer 0)"
+expect "staged jobs wait for room, CPU full: no more offers" "BUSY adaptive: staged jobs already wait" "$(GPU_FAKE_CPU=90 offer 0)"
 release
 
 # adapt_cpu: CPU % between two readings of /proc/stat.

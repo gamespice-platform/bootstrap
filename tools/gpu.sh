@@ -1359,9 +1359,18 @@ jobs_active() {
 # staging has 15 GB and one 5 GB import waiting there refused every 2 GB suite for 15 minutes while its CPU sat at 30%
 # (2026-12-24); small suites that fit pass, and past that age they hold again so the big job gets its drain.
 jobs_short() {
-	local av=${GPU_FAKE_AVAIL_GB:-$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)}
-	jobs_live | awk -v n="$(date +%s)" -v s="$1" -v av="${av:-0}" -v res="${reserve:-4}" -v hold="${GPU_ROOM_MEM_HOLD_S:-600}" \
-		'$2 == "room" && n - $3 >= s && !(av + 0 < $5 + res && n - $3 < hold) {f = 1} END {exit !f}'
+	local av=${GPU_FAKE_AVAIL_GB:-$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)} k v
+	# hard: a waiter past the hold. soft: a CPU-bound waiter younger than the hold; it holds the offers only while the measured
+	# CPU has no room (adapt_check refuses). With room the offers pass, so the box does not sawtooth at 60% while suites wait
+	# (ph, 2026-12-24); past the hold it holds again so a big job gets its drain. Memory-bound young waiters hold nothing.
+	k=$(jobs_live | awk -v n="$(date +%s)" -v s="$1" -v av="${av:-0}" -v res="${reserve:-4}" -v hold="${GPU_ROOM_MEM_HOLD_S:-600}" \
+		'$2 == "room" && n - $3 >= s { if (n - $3 >= hold) h = 1; else if (av + 0 >= $5 + res) c = 1 } END {print (h ? "hard" : c ? "soft" : "none")}')
+	case $k in
+		hard) return 0 ;;
+		soft) v=$(adapt_check "${cost:-1}" 1) || return 0
+			case $v in refuse*) return 0 ;; esac ;;
+	esac
+	return 1
 }
 jobs_rt() { jobs_live | awk '$4 == 1 {if ($2 == "run") r = 1; else w = 1} END {print (r ? "run" : w ? "wait" : "")}'; }
 # gate_take <import|run> <need_gb> <limit_s>: starts the process if the box has room now, else says why in $gate_why ($gate_room=1:
