@@ -52,6 +52,13 @@ expect "waiting jobs do not count as running" 0 "$(HOME=$h bash -c '. "$HOME/gua
 sh_() { HOME=$h bash -c '. "$HOME/guard.sh"; jobs_short "$1" && echo short || echo fine' _ "$1"; }
 expect "a job 40 s short of room: no more offers" short "$(sh_ 25)"
 expect "not yet at 60 s" fine "$(sh_ 60)"
+# 2026-12-24: a job that waits for memory (needs 5 + reserve 4, 6 GB available) does not hold small offers for long; past 600 s it does.
+release; job room 40 0 5
+shm() { HOME=$h GPU_FAKE_AVAIL_GB=$1 bash -c '. "$HOME/guard.sh"; reserve=4; jobs_short 25 && echo short || echo fine'; }
+expect "a memory waiter lets offers pass while RAM is short" fine "$(shm 6)"
+expect "RAM enough for it: it is no memory waiter, offers hold" short "$(shm 9)"
+release; job room 700 0 5
+expect "a memory waiter past 600 s holds the offers again" short "$(shm 6)"
 release; echo "run 1 0 2 0" > "$h/gpu/.jobs/999999999"
 expect "a dead job's record does not count" 0 "$(HOME=$h bash -c '. "$HOME/guard.sh"; jobs_active')"
 [ -e "$h/gpu/.jobs/999999999" ] && bad "the dead record stayed" || ok "and is removed"
