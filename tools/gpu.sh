@@ -1668,14 +1668,22 @@ adapt_psi() { # [measured cpu %]
 }
 # The starts it charges are ~/gpu/adapt.starts (processes started), or adapt.seats for an offer (jobs let in since).
 adapt_check() { # <cost> <mode 1|log> [starts|seats]
-	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram ns live now recent closed=0 st v psi ramp=${GPU_ADAPT_RAMP_S:-90}
+	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram ns live now recent t0=0 closed=0 st v psi ramp=${GPU_ADAPT_RAMP_S:-90}
 	s=$(adapt_sample) || { echo "static - - - no-sample"; return 1; }
 	read -r thr load cpu gpu vram ns live <<<"$s"
 	[ "$live" != 1 ] || [ "$ramp" -le "${GPU_ADAPT_RAMP_LIVE_S:-45}" ] || ramp=${GPU_ADAPT_RAMP_LIVE_S:-45}
 	now=${GPU_FAKE_NOW:-$(date +%s)}
 	st=~/gpu/adapt.$mode.closed
 	[ -e "$st" ] && closed=1
-	recent=$(awk -v n="$now" -v r="$ramp" '$1 > n - r' ~/gpu/"adapt.${3:-starts}" 2>/dev/null | wc -l)
+	# A process started before the live CPU reading's window is in that reading already (godot is at ~0.9 core within 10 s), so
+	# with a live reading a start is charged only for the part of the window it was not there for (+ GPU_ADAPT_SETTLE_S).
+	# 2026-12-24: the flat charge added ~4.7 phantom starts and refused ph at 60% CPU with suites waiting. Seats (jobs let in,
+	# not yet running) and load1 keep the flat charge.
+	[ "$live" != 1 ] || [ "${3:-starts}" != starts ] || read -r t0 _ 2>/dev/null < ~/gpu/adapt.cpu || t0=0
+	recent=$(awk -v n="$now" -v r="$ramp" -v t0="${t0:-0}" -v st="${GPU_ADAPT_SETTLE_S:-5}" '$1 > n - r {
+		f = 1; if (t0 > 0 && n > t0) { f = ($1 + st - t0) / (n - t0); if (f > 1) f = 1; if (f < 0) f = 0 }
+		sum += f } END { printf "%.2f", sum }' ~/gpu/"adapt.${3:-starts}" 2>/dev/null)
+	recent=${recent:-0}
 	psi=$(adapt_psi "$cpu")
 	v=$(awk -v psi="$psi" -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" -v ns="$ns" -v smin="${GPU_ADAPT_START_MIN:-0.5}" \
 		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-80}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" -v vmax="${GPU_ADAPT_VRAM_MAX:-90}" 'BEGIN {

@@ -91,6 +91,17 @@ release
 cpu() { HOME=$h GPU_FAKE_NOW=$1 GPU_PROC_STAT=$h/stat bash -c '. "$HOME/guard.sh"; adapt_cpu || echo none'; }
 echo "cpu 100 0 0 900 0 0 0 0" > "$h/stat"; expect "one reading is no measurement" none "$(cpu 1000)"
 echo "cpu 200 0 0 1200 0 0 0 0" > "$h/stat"; expect "100 busy of 400 is 25%" 25 "$(cpu 1015)"
+# 2026-12-24: with a live CPU reading a start is charged only for the part of its window it missed. Window 1000-1020,
+# 50% of 40 threads = 20 used; hi 75% = 30; cost 1.5.
+live() { echo "cpu 200 0 0 1200 0 0 0 0" > "$h/stat"; printf '0 0 0\n1000 100 1000\n' > "$h/gpu/adapt.cpu"; printf '%s\n' "$@" > "$h/gpu/adapt.${kind:-starts}"
+	echo "cpu 300 0 0 1100 0 0 0 0" > "$h/stat"; rm -f "$h/gpu/adapt.1.closed"
+	unset GPU_FAKE_CPU; HOME=$h GPU_FAKE_NOW=1020 GPU_FAKE_THREADS=40 GPU_FAKE_LOAD=1 GPU_PROC_STAT=$h/stat GPU_ADAPT_HI=75 GPU_ADAPT_RAMP_S=45 bash -c '. "$HOME/guard.sh"; adapt_check 1.5 1 "$1"' _ "${kind:-starts}"; }
+expect "starts before the CPU window are in the reading" "admit 20.0 30.0 40" "$(live 980 985 990 995 995 995)"
+expect "a start inside the window is charged the part it missed" "admit 20.8 30.0 40" "$(live 1005)"
+expect "a burst just now is charged in full" "refuse 29.0 30.0 40 starts" "$(live 1018 1018 1018 1018 1018 1018)"
+expect "seats keep the flat charge" "refuse 29.0 30.0 40 starts" "$(kind=seats live 990 990 990 990 990 990)"
+rm -f "$h/gpu/adapt.starts" "$h/gpu/adapt.seats" "$h/gpu/adapt.cpu" "$h/gpu/adapt.1.closed"
+
 psi() { HOME=$h GPU_FAKE_PSI="$2" bash -c '. "$HOME/guard.sh"; adapt_psi "$1"; echo .' _ "$1"; }
 expect "CPU pressure at 20% CPU is a burst, not a full box" . "$(psi 20 '40 0 0')"
 expect "at 70% it counts" "psi-cpu=40%" "$(psi 70 '40 0 0')"
