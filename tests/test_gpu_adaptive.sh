@@ -82,7 +82,7 @@ export GPU_FAKE_CPU=- GPU_FAKE_GPU=-
 # 2026-12-22: ph's own settings, from set_box itself: at the 91% CPU / 46 suites that timed suites out it must refuse.
 boxfn=$home/box.sh; sed -n '/^adapt_mode() {/,/^}/p;/^set_box() {/,/^}/p' "$here/tools/gpu.sh" > "$boxfn"
 benv() { bash -c "SSH_OPTS=() PROBE_T=5; . '$boxfn'; set_box $1; echo \"\$ADAPT_ENV\"; echo \"\$SUITE_CEIL \$SUITE_MAX_GB \$ADAPT_COST\""; }
-expect "ph limits" "64 12 1.5" "$(benv ph | tail -1)"
+expect "ph limits" "200 12 1.5" "$(benv ph | tail -1)"
 ph() { rm -f "$home/gpu/adapt.1.closed"; env $(benv ph | head -1) HOME="$home" GPU_FAKE_THREADS=40 GPU_FAKE_NOW=1000 GPU_FAKE_LOAD=40 "$@" bash -c ". '$guard'; adapt_check \$GPU_ADAPT_COST 1"; }
 expect "ph refuses at 77% CPU" "refuse 30.8 30.0" "$(ph GPU_FAKE_CPU=77 GPU_FAKE_SUITES=46)"
 expect "ph fills up to 70%" "admit 28.0 30.0" "$(ph GPU_FAKE_CPU=70 GPU_FAKE_SUITES=46)"
@@ -130,11 +130,12 @@ run() { # <mode> <load> : 2 static slots, ceiling 4, rt_busy 30
 		bash "$snip" proj 2 1 6 me 0 600 game 0 4 0 2 30 true 2>&1; }
 hold suite.1.lock; hold suite.2.lock
 expect "mode 1: past the static count on headroom" "START slot=3" "$(run 1 1)"
-[ "$(wc -l < "$home/gpu/adapt.starts" 2>/dev/null)" = 1 ] && ok "mode 1 counts the start" || bad "mode 1 did not record the start"
-cp "$home/gpu/adapt.starts" "$home/starts.before"
+[ "$(wc -l < "$home/gpu/adapt.seats" 2>/dev/null)" = 1 ] && ok "mode 1 counts the start" || bad "mode 1 did not record the start"
+cp "$home/gpu/adapt.seats" "$home/starts.before"
 got=$(HOME=$home GPU_MIN_DISK_GB=0 GPU_FAKE_NOW=2000 GPU_ADAPT_MODE=1 GPU_ADAPT_CEIL=4 GPU_FAKE_LOAD=0 bash "$snip" memproj 2 1 6 me 0 600 game 99999 4 0 1 30 true 2>&1 < /dev/null)
-[[ $got == "BUSY only"* ]] && cmp -s "$home/gpu/adapt.starts" "$home/starts.before" && ok "an offer refused for memory is no start" || bad "refused offer counted as a start: $got"
-rm -f "$home/gpu/adapt.starts"
+[[ $got == "BUSY only"* ]] && cmp -s "$home/gpu/adapt.seats" "$home/starts.before" && ok "an offer refused for memory is no start" || bad "refused offer counted as a start: $got"
+rm -f "$home/gpu/adapt.seats"
+for p in "${holders[@]}"; do mkdir -p "$home/gpu/.jobs"; echo "run 1000 0 2 0" > "$home/gpu/.jobs/$p"; done
 expect "mode 1: no headroom" "BUSY adaptive: 2 jobs run here, load refuse" "$(run 1 11)"
 rm -f "$home/gpu/adapt.1.closed"
 expect "mode 1: no sample keeps the static count" "BUSY all 2 suite slots (no load sample" "$(run 1 bad)"

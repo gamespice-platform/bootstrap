@@ -1,0 +1,63 @@
+--- a/bin/hv	2026-12-24 00:19:20.105601546 -0500
++++ b/bin/hv	2026-12-24 00:19:20.105601546 -0500
+@@ -41,7 +41,7 @@
+   esac
+   gpu=${HEAVY_OFFLOAD:-}; [ -n "$gpu" ] || gpu=$(sed -n 's/^ *HEAVY_OFFLOAD=//p;s/^OFFLOAD=//p' /etc/heavy.conf 2>/dev/null | awk '{print $1}' | tail -1)
+   [ -x "${gpu:-}" ] || gpu=/home/gamedev/godot/gs-bootstrap/tools/gpu.sh
+-  echo "mode: $(hv_adapt_mode)   shard cap: ${HV_SHARD_MAX:-$([ "$(hv_adapt_mode)" = 1 ] && echo "${HV_SHARD_MAX_ADAPTIVE:-40} (adaptive)" || echo "16 (static)")}"
++  echo "mode: $(hv_adapt_mode)   shard cap: ${HV_SHARD_MAX:-$([ "$(hv_adapt_mode)" = 1 ] && echo "${HV_SHARD_MAX_ADAPTIVE:-200} (adaptive, 0 = none)" || echo "16 (static)")}"
+   timeout 90 "$gpu" capacity 2>&1
+   exit 0
+ fi
+@@ -379,9 +379,11 @@
+ # output in a temp file (streamed to our stdout as it grows) and, when that file has such a line AND has not grown for
+ # HV_PARSE_QUIET seconds (default 180), kills the job's process tree and exits 66 with a message. Works for offloaded
+ # jobs too (their output comes back through the ssh). HV_NO_GUARD=1 disables. rc 66 = broken script, fix it and rerun.
++# 2026-12-24: a job whose output passes HV_LOG_MAX_MB (default 200, 0 = no limit) is ended with exit 67 (a script error in a
++# loop wrote a 38.7 GB guard file on 12-22: growing output counted as progress). Files of a killed hv: gs-bootstrap gpu_heal.sh.
+ hv_guard() {
+   if [ "${HV_NO_GUARD:-0}" = 1 ]; then "$@"; return $?; fi
+-  local tmp pid tpid last=-1 lastt now sz q=${HV_PARSE_QUIET:-180} rc hit
++  local tmp pid tpid last=-1 lastt now sz q=${HV_PARSE_QUIET:-180} rc hit mb=${HV_LOG_MAX_MB:-200} d
+   # Staging files go to HV_TMPDIR (default: disk, ~/.fleet/tmp; /tmp is a 21G tmpfs that 780 leaked files once filled).
+   # The trap removes the file when hv is killed (TERM/INT/HUP skipped the rm below); tmp-reaper is the backstop.
+   mkdir -p "${HV_TMPDIR:-$HOME/.fleet/tmp}" 2>/dev/null
+@@ -393,6 +395,14 @@
+   while kill -0 "$pid" 2>/dev/null; do
+     sleep 5
+     now=$(date +%s); sz=$(stat -c %s "$tmp" 2>/dev/null || echo 0)
++    if [ "$mb" -gt 0 ] && [ "$sz" -gt $((mb * 1048576)) ]; then
++      kill "$tpid" 2>/dev/null; d=$(hv_desc "$pid")
++      kill -TERM -- "-$pid" $d 2>/dev/null; sleep 3; kill -KILL -- "-$pid" $d 2>/dev/null
++      echo; echo "hv: LOG TOO BIG: the job wrote $((sz / 1048576)) MB of output (limit HV_LOG_MAX_MB=$mb, 0 = no limit); killed it (exit 67)."
++      echo "hv: the line it repeats: $(tail -c 200000 "$tmp" | tail -n +2 | head -n -1 | cut -c1-300 | sort | uniq -c | sort -rn | awk 'NR == 1 {n = $1; sub(/^ *[0-9]+ /, ""); print $0 " (" n " times in the last 200 KB)"}')"
++      echo "hv: fix that error, or raise the limit if the output is wanted."
++      rm -f "$tmp"; return 67
++    fi
+     if [ "$sz" != "$last" ]; then last=$sz; lastt=$now; continue; fi
+     [ $((now - lastt)) -ge "$q" ] || continue
+     hit=$(grep -m1 -E 'SCRIPT ERROR: (Parse|Compile) Error|Failed to load script|Parse Error:' "$tmp" 2>/dev/null) || continue
+@@ -488,11 +498,11 @@
+   [ "$jobs" -lt 2 ] && jobs=2
+   # 2026-12-11: the static cap of 16 bound every full FC shard (x12.9-15.1 parallel, 61-84k suite-seconds in 74-92 min
+   # wall) while PH had 36 and staging02 12 slots free. In adaptive mode the boxes' own admission (live headroom, memory
+-  # reserve, RT/exclusive guards) is the limit, so the cap rises to HV_SHARD_MAX_ADAPTIVE (40); `free` above already
++  # reserve, RT/exclusive guards) is the limit; HV_SHARD_MAX_ADAPTIVE (200, 0 = none) is a backstop; `free` above already
+   # comes from adaptive capacity. HV_SHARD_MAX set by the caller still wins.
+   local cap=${HV_SHARD_MAX:-16}
+-  [ -z "${HV_SHARD_MAX:-}" ] && [ "$(hv_adapt_mode)" = 1 ] && cap=${HV_SHARD_MAX_ADAPTIVE:-40}
+-  [ "$jobs" -gt "$cap" ] && jobs=$cap
++  [ -z "${HV_SHARD_MAX:-}" ] && [ "$(hv_adapt_mode)" = 1 ] && cap=${HV_SHARD_MAX_ADAPTIVE:-200}
++  [ "$cap" -gt 0 ] && [ "$jobs" -gt "$cap" ] && jobs=$cap
+   [ "$jobs" -gt ${#suites[@]} ] && jobs=${#suites[@]}
+   echo "hv: shard: ${#suites[@]} suite(s) over $jobs job(s) (${free:-?} free box slots now); output in $run" >&2
+   local t0; t0=$(date +%s)
+@@ -501,7 +511,7 @@
+     # 2026-11-11: build lane, so gpu.sh route/offer can hand it to a box (kind=parse: the box imports, then runs game.sh's parse_all;
+     # the trailing hv-parse-pass word is what gpu.sh recognises, it runs its own snippet there). The " --import " word is spelled via $IMP
+     # because heavy puts any command with that word in the check lane, which is never offered to a box. Run here, it is this snippet.
+-    ( heavy -- timeout 1800 bash -c 'GODOT=godot RED= GRN= OFF= IMP=--import
++    ( HV_PARSE_QUIET=1800 hv_guard heavy -- timeout 1800 bash -c 'GODOT=godot RED= GRN= OFF= IMP=--import
+         timeout 600 "$GODOT" --headless --path . $IMP >/dev/null 2>&1
+         eval "$(sed -n "/^PARSE_NOISE=/,/^}/p" game.sh)"
+         parse_all; f=$?; [ "$f" = 0 ] && echo "  ok   every script parses"; exit "$f"' hv-parse-pass > "$run/_parse.out" 2>&1 </dev/null

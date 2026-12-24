@@ -173,14 +173,16 @@ die() { echo "gpu.sh: $*" >&2; exit 2; }
 # memory: with ~6-7 GB available the reserve (4) + SUITE_MIN_GB (2) lets 1-2 suites in at a time and the owner
 # kept >= 4 GB (lowest sample 4 GB, 6 GB during the run). ph's 20 x ~1.1 GB is far inside its ~60 GB free.
 # 2026-12-10 (gpu-adaptive-admission-1): staging02 8 -> 12 slots. Measured with 8/8 taken: load 1.6 on 12 threads, GPU
-# 22%, 24 GB free; a suite is 0.3-1.1 cores. SUITE_CEIL (GPU_SUITE_CEIL) is the hard ceiling adaptive mode may reach.
+# 22%, 24 GB free; a suite is 0.3-1.1 cores. SUITE_CEIL (GPU_SUITE_CEIL) only a backstop in adaptive mode (0 = none):
+# 2026-12-23: seats are places to wait, the load decides at the start of each import and suite (gate_take). ph's 64 seats were
+# all taken with 18 jobs working, staging02's 16 with one.
 # RT_MAX / RT_BUSY (2026-11-13): real-time suites (REALTIME_SUITES) failed on staging02 only when all 8 slots were busy
 # (runner stalls of 90-165 ms): a box runs at most RT_MAX of them at once, starts one only while fewer than RT_BUSY
 # jobs run there, and while one runs it takes no other job past RT_BUSY. GPU_RT_MAX / GPU_RT_BUSY override.
 # Adaptive admission mode (2026-12-10, nightly gpu-adaptive-admission-1; the math is adapt_check in GUARD_FN):
 #   0    the static SUITE_SLOTS count alone (the kill switch)
 #   log  (default) the static count decides; each box writes what adaptive would have done to ~/gpu/admit.tsv
-#   1    slots up to SUITE_CEIL, and live CPU/GPU headroom decides; SUITE_SLOTS is then only the fallback when the box
+#   1    seats up to SUITE_CEIL (a backstop), and live CPU/GPU headroom decides; SUITE_SLOTS is then only the fallback when the box
 #        cannot be sampled. Memory reserve, the desktop guard and RT_MAX/RT_BUSY apply in every mode.
 # GPU_ADAPTIVE wins; else the first word of $HEAVY_DIR/gpu-adaptive (one switch for every heavy on dev02).
 adapt_mode() {
@@ -195,19 +197,19 @@ set_box() {
 	local hi=85 lo=80 ramp=90 cost=1 smin=0.5 psicpu=25
 	case $BOX in
 		staging)   HOST=gamedev@staging.deacon.internal;   BOX_DESC="the laptop (staging)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_CEIL=${GPU_SUITE_CEIL:-12} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
-		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-4} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-2} RT_MAX=${GPU_RT_MAX:-1} RT_BUSY=${GPU_RT_BUSY:-3} ;;
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-7} SUITE_CEIL=${GPU_SUITE_CEIL:-48} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-6} DESKTOP_GUARD=0
+		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-4} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-6} RT_MAX=${GPU_RT_MAX:-1} RT_BUSY=${GPU_RT_BUSY:-3} ;;
 		staging02) HOST=gamedev@staging02.deacon.internal; BOX_DESC="the desktop (staging02)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-12} SUITE_CEIL=${GPU_SUITE_CEIL:-16} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-8} DESKTOP_GUARD=1
-		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-3} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-4} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-5} ;;
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-12} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-8} DESKTOP_GUARD=1
+		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-3} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-16} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-5} ;;
 		# ph-tmc-dev (2026-11-07): a build/test VM, no GPU, 40 vCPUs, 112 GB, 320 GB disk. Suites and python jobs only (it is in
 		# no shot or exclusive list); ~/gpu/janitor.sh keeps the disk under budget. Nobody sits at it, so no desktop guard.
 		ph)        HOST=gamedev@ph-tmc-dev.deacon.internal; BOX_DESC="the build VM (ph)"
-		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-64} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-12} DESKTOP_GUARD=0
-		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-16} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
+		           SUITE_SLOTS=${GPU_SUITE_SLOTS:-64} SUITE_CEIL=${GPU_SUITE_CEIL:-200} SUITE_MAX_GB=${GPU_SUITE_MAX_GB:-12} DESKTOP_GUARD=0
+		           SUITE_RESERVE_GB=${GPU_SUITE_RESERVE_GB:-8} SUITE_VARIANTS=${GPU_SUITE_VARIANTS:-64} RT_MAX=${GPU_RT_MAX:-2} RT_BUSY=${GPU_RT_BUSY:-30}
 		           # 2026-12-22: 90/85 of measured CPU with a half-core start and a ceiling of 96 took ph to load 107 on 40
 		           # threads at 91% CPU, and suites timed out: every start is an import of 1-4 cores a minute later. Now 75/68,
-		           # a start counts 1-1.5 cores for 90 s, CPU pressure stops starts at 15%, ceiling 64; the overflow goes to
+		           # a start counts 1-1.5 cores for 90 s, CPU pressure stops starts at 15%; the overflow goes to
 		           # the GPU boxes. The per-suite cap went 6 -> 12 GB: the "out of memory" kills were that cap (zombie-zone's
 		           # headless_solo_edit) while 65 GB were free.
 		           hi=75 lo=68 cost=1.5 smin=1 psicpu=15 ;;
@@ -215,11 +217,12 @@ set_box() {
 	esac
 	HOST=${GPU_HOST:-$HOST}
 	ADAPT=$(adapt_mode)
-	SCAN_SLOTS=$SUITE_SLOTS; [[ $ADAPT == 1 ]] && (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL
+	SCAN_SLOTS=$SUITE_SLOTS
+	if [[ $ADAPT == 1 ]]; then (( SUITE_CEIL == 0 )) && SCAN_SLOTS=1000; (( SUITE_CEIL > SUITE_SLOTS )) && SCAN_SLOTS=$SUITE_CEIL; fi
 	ADAPT_COST=${GPU_ADAPT_COST:-$cost}
 	# Settings of reserve_state (GUARD_FN) for the remote shells.
 	RESERVE_ENV="GPU_PLAN=$(plan_on && echo 1 || echo 0) GPU_RESERVE=${GPU_RESERVE:-1} GPU_RESERVE_FRESH_S=${GPU_RESERVE_FRESH_S:-180} GPU_RESERVE_MAX_S=${GPU_RESERVE_MAX_S:-6000} GPU_RESERVE_SUITE_WIN_S=${GPU_RESERVE_SUITE_WIN_S:-1200} GPU_PLAN_MAX_S=${GPU_PLAN_MAX_S:-900} GPU_PLAN_TURN_S=${GPU_PLAN_TURN_S:-300}"
-	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} ${RESERVE_ENV:-}"
+	ADAPT_ENV="GPU_ADAPT_MODE=$ADAPT GPU_ADAPT_CEIL=$SUITE_CEIL GPU_ADAPT_COST=$ADAPT_COST GPU_ADAPT_START_MIN=${GPU_ADAPT_START_MIN:-$smin} GPU_ADAPT_PSI_CPU=${GPU_ADAPT_PSI_CPU:-$psicpu} GPU_ADAPT_HI=${GPU_ADAPT_HI:-$hi} GPU_ADAPT_LO=${GPU_ADAPT_LO:-$lo} GPU_ADAPT_RAMP_S=${GPU_ADAPT_RAMP_S:-$ramp} GPU_ADAPT_GPU_MAX=${GPU_ADAPT_GPU_MAX:-95} GPU_ADAPT_PSI_CPU_MIN=${GPU_ADAPT_PSI_CPU_MIN:-50} GPU_ADAPT_RAMP_LIVE_S=${GPU_ADAPT_RAMP_LIVE_S:-45} GPU_RUN_WAIT_S=${GPU_RUN_WAIT_S:-3600} GPU_GO_WAIT_S=${GPU_GO_WAIT_S:-3600} GPU_ROOM_WAIT_S=${GPU_ROOM_WAIT_S:-25} GPU_LOG_MAX_MB=${GPU_LOG_MAX_MB:-200}${GPU_IMPORT_SLOTS:+ GPU_IMPORT_SLOTS=$GPU_IMPORT_SLOTS} ${RESERVE_ENV:-}"
 	# A capture's two remote shells: the suites' admission settings, plus the import lane's (lane_try in REMOTE_SHOT).
 	SHOT_ENV="GPU_SHOT_IMPORT_SLOTS=${GPU_SHOT_IMPORT_SLOTS:-3} GPU_SHOT_IMPORT_GB=${GPU_SHOT_IMPORT_GB:-3} GPU_SHOT_IMPORT_COST=${GPU_SHOT_IMPORT_COST:-2} GPU_SHOT_AHEAD=${GPU_SHOT_AHEAD:-2} GPU_SHOT_RESERVE_GB=$SUITE_RESERVE_GB GPU_SHOT_IMPORT_S=${GPU_SHOT_IMPORT_S:-900} GPU_SHOT_IMPORT_TRIES=${GPU_SHOT_IMPORT_TRIES:-3} GPU_MIN_DISK_GB=${GPU_MIN_DISK_GB:-20} $ADAPT_ENV"
 	SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
@@ -788,20 +791,26 @@ exit 3'
 # RUN_WATCH (args: window seconds, log, regex, command...) runs the command with its stdout and stderr passed through as
 # before and also copied to the log (~/gpu/run.<project>.log). For the first GPU_PARSE_WINDOW seconds (default 120, 0 = the
 # whole run) it watches the log for RUN_ERR_RE, a script that failed to compile; on a match it prints the errors, kills the
-# run's process group (timeout, xvfb-run, godot) and exits 3. Runtime SCRIPT ERRORs are not matched: those runs finish.
-RUN_WATCH='w=$1 log=$2 re=$3; shift 3
+# run's process group (timeout, xvfb-run, godot) and exits 3. A log past GPU_LOG_MAX_MB (200, 0 = no limit; "<window>:<mb>" in
+# the first argument) ends the run at any time with 67. Runtime SCRIPT ERRORs are not matched: those runs finish.
+RUN_WATCH='w=${1%:*} mb=200 log=$2 re=$3; [[ $1 != *:* ]] || mb=${1#*:}; shift 3
 : >"$log"
 setsid "$@" > >(tee -a "$log") 2> >(tee -a "$log" >&2) &
 p=$!
 while kill -0 "$p" 2>/dev/null; do
-	if grep -qE "$re" "$log"; then
+	if (( w == 0 || SECONDS < w )) && grep -qE "$re" "$log"; then
 		sleep 1
 		echo "gpu.sh: PARSE ERROR in the run on $(hostname) (log $log), stopped it:" >&2
 		'"$PARSE_REPORT"'
 		kill -TERM -- -"$p" 2>/dev/null; sleep 3; kill -KILL -- -"$p" 2>/dev/null
 		exit 3
 	fi
-	(( w > 0 && SECONDS >= w )) && break
+	if (( mb > 0 && $(stat -c %s "$log" 2>/dev/null || echo 0) > mb * 1048576 )); then
+		echo "gpu.sh: this run printed more than $mb MB (GPU_LOG_MAX_MB, 0 = no limit), stopped it. It repeated: $(tail -c 2000 "$log" | tail -n 2 | head -n 1 | cut -c1-200)" >&2
+		kill -TERM -- -"$p" 2>/dev/null; sleep 3; kill -KILL -- -"$p" 2>/dev/null
+		wait; truncate -s "${mb}M" "$log"; exit 67
+	fi
+	(( w > 0 && SECONDS >= w )) && { (( mb > 0 )) || break; sleep 5; continue; }
 	sleep 1
 done
 wait "$p"; rc=$?
@@ -960,7 +969,7 @@ excl() {
 box_excl_score() {
 	"${SSHQ[@]}" "bash -c $(printf '%q' 'cd ~/gpu 2>/dev/null || { echo "0 0"; exit 0; }
 busy=0; sc=0
-for n in $(seq 1 "$1"); do exec {f}>>"suite.$n.lock"; flock -n "$f" || busy=$((busy+1)); exec {f}>&-; done
+for n in $(seq 1 "$1"); do [ -e "suite.$n.lock" ] || continue; exec {f}>>"suite.$n.lock"; flock -n "$f" || busy=$((busy+1)); exec {f}>&-; done
 exec 9>>.lock; flock -n -s 9 || sc=$((sc+1000))
 # 2: a run beside the suites (excl). Only a running exclusive job keeps it out; the fewer jobs and frames here the better.
 if [ "$2" = 2 ]; then
@@ -1031,6 +1040,15 @@ learned_est_s() {
 	[[ ! -r $f ]] || s=$(awk -F'\t' -v key="$1" -v n="${GPU_MEM_HISTORY:-8}" '$5 == key && match($4, /wall_s=[0-9]+/) { v[++c] = substr($4, RSTART + 7, RLENGTH - 7) + 0 }
 		END { for (i = (c > n ? c - n + 1 : 1); i <= c; i++) if (v[i] > m) m = v[i]; if (c) printf "%d", m * 1.1 + 60 }' "$f" 2>/dev/null)
 	echo "${s:-300}"
+}
+
+# learned_limit_s <key>: the time limit of a job whose caller set none: 5 times its longest recorded run (3 runs or more), at
+# least 1800 s and at most 5400, the limit without records. A hung suite held a seat, and an exclusive job, for 90 minutes.
+learned_limit_s() {
+	local f=${GPU_STATS_FILE:-$HOME/.fleet/gpu-stats.tsv} s=
+	[[ ! -r $f ]] || s=$(awk -F'\t' -v key="$1" '$5 == key && match($4, /wall_s=[0-9]+/) { v = substr($4, RSTART + 7, RLENGTH - 7) * 5; c++; if (v > m) m = v }
+		END { if (c >= 3) printf "%d", (m < 1800 ? 1800 : m > 5400 ? 5400 : m) }' "$f" 2>/dev/null)
+	echo "${s:-5400}"
 }
 
 # A person at the machine: a local, active login that owns a seat (a graphical or console
@@ -1174,8 +1192,9 @@ plan_late() { local due; due=$(plan_due); [ -n "$due" ] && [ "$(date +%s)" -ge "
 plan_turn() { [ "$1" -le "$2" ] && [ $(($(date +%s) - $(reserve_get quiet.end))) -lt 60 ]; }
 # plan_fits <seconds>: may a shared job of this length start? Always without a waiting exclusive job. Otherwise it must be done by
 # the planned start (refreshed every 10 s) and by the deadline (plan_due). Past the deadline only what cannot delay the
-# waiting job starts: work that ends before a job from before the deadline is expected to, and up to 2 min of work while
-# such a job overruns. Jobs started later never make room, so the wait ends with the last job that ran at the deadline.
+# waiting job starts: work that ends before a job from before the deadline is expected to, and while such a job overruns, work
+# up to half its age (2 to 15 min, the guess plan_end makes too; 2026-12-23: a flat 2 min kept staging02 at one job for 14
+# minutes beside a probe 834 s past its estimate). Jobs started later never make room, so the wait ends with the last job that ran at the deadline.
 # Suites get a turn after an exclusive job: up to 30 min long, GPU_PLAN_TURN_S (300) when the next one is past its deadline.
 plan_fits() {
 	local now due plan= lim f s e over=0 turn=1800
@@ -1188,13 +1207,17 @@ plan_fits() {
 		lim=$due
 		for f in "$(plan_dir)"/*; do
 			s= e=; read -r s e 2>/dev/null < "$f"; [ -n "$e" ] && [ "$s" -le "$due" ] && kill -0 "${f##*/}" 2>/dev/null || continue
-			[ "$e" -gt "$now" ] || over=1
+			if [ "$e" -le "$now" ]; then
+				e=$(((now - s) / 2)); [ "$e" -ge 120 ] || e=120; [ "$e" -le 900 ] || e=900
+				[ "$e" -le "$over" ] || over=$e
+				continue
+			fi
 			[ "$e" -le "$lim" ] || lim=$e
 		done
 		if [ -n "$plan" ] && [ "$plan" -lt "$lim" ]; then lim=$plan; fi
 		if [ "$now" -ge "$due" ]; then
 			turn=${GPU_PLAN_TURN_S:-300}
-			if [ "$over" = 1 ] && [ "$1" -le 120 ]; then return 0; fi
+			if [ "$1" -le "$over" ]; then return 0; fi
 		fi
 	fi
 	[ $((now + $1)) -gt "$lim" ] || return 0
@@ -1278,22 +1301,107 @@ plan_shared() {
 # used to hold it from the offer on: a suite whose upload took 18 min kept a benchmark waiting past its deadline (staging02,
 # 2026-12-23). It keeps its slot and workspace. Parked, it waits for a start that fits the plan (marked as a waiting suite, so
 # it gets the suites' turn); after GPU_PLAN_MAX_S it takes that turn whatever its length. GPU_PLAN=0: held throughout.
-share_park() { [ "${GPU_PLAN:-0}" = 1 ] || return 0; exec 9>&-; plan_unnote; }
-share_take() {
-	[ "${GPU_PLAN:-0}" = 1 ] || return 0
-	local t0 now said=; t0=$(date +%s)
+share_park() { job_unnote; [ "${GPU_PLAN:-0}" = 1 ] || return 0; exec 9>&-; plan_unnote; }
+# The third argument (2026-12-23, adaptive mode 1) makes it the place where the box's load decides (gate_take): a job passes it
+# right before each process it starts. The offer used to be that place, but between offer and start lie an upload and the import
+# locks: on ph 43 of 61 admitted jobs were only waiting, and with every seat taken the box stood at 45% CPU. A seat is now
+# just a place to wait. After GPU_RUN_WAIT_S (3600, 0 = never) without room it returns 75 and the caller gives the job back.
+share_take() { # <seconds> <who> [import|run] [need_gb] [limit_s]
+	local gate=0 r=0 t0 now said= st= ns since=0 last=0 why
+	if [ "${GPU_ADAPT_MODE:-0}" = 1 ] && [ -n "${3:-}" ]; then gate=1; [ "$3" != run ] || r=${rt:-0}; fi
+	[ "${GPU_PLAN:-0}" = 1 ] || [ "$gate" = 1 ] || return 0
+	t0=$(date +%s)
 	while :; do
-		now=$(date +%s)
-		if flock -n "$HOME/gpu/.gate" true && { plan_fits "$1" || { [ $((now - t0)) -ge "${GPU_PLAN_MAX_S:-900}" ] && plan_turn 0 0; }; }; then
+		now=$(date +%s); why="a GPU job there" ns=wait gate_why= gate_room=
+		if [ "${GPU_PLAN:-0}" != 1 ]; then
+			gate_take "$3" "${4:-2}" "${5:-0}" && { plan_note "$1"; break; }
+		elif flock -n "$HOME/gpu/.gate" true && { plan_fits "$1" || { [ $((now - t0)) -ge "${GPU_PLAN_MAX_S:-900}" ] && plan_turn 0 0; }; }; then
 			exec 9>>"$HOME/gpu/.lock"
-			if flock -n -s 9; then plan_note "$1"; fair_clear suite "$2"; break; fi
+			if flock -n -s 9 && { [ "$gate" = 0 ] || gate_take "$3" "${4:-2}" "${5:-0}"; }; then plan_note "$1"; fair_clear suite "$2"; break; fi
 			exec 9>&-
 		fi
-		fair_mark suite "$2"
-		[ -n "$said" ] || echo "gpu.sh: staged on $(hostname); waiting for a GPU job there before the next ~$1 s" >&2
-		said=1; sleep "${GPU_FAIR_POLL_S:-3}"
+		if [ -n "$gate_why" ]; then why=$gate_why; [ -z "$gate_room" ] || ns=room; else fair_mark suite "$2"; fi
+		if [ "$gate" = 1 ]; then
+			[ "$ns" = "$st" ] || { st=$ns since=$now; job_note "$st" "$since" "$r" "${4:-2}" 0; }
+			if [ $((now - last)) -ge 60 ]; then last=$now; adapt_log "gate-$3" "refuse - - - ${why// /_}" "$(jobs_active)" "${project:-}"; fi
+			if [ "${GPU_RUN_WAIT_S:-3600}" != 0 ] && [ $((now - t0)) -ge "${GPU_RUN_WAIT_S:-3600}" ]; then
+				job_unnote; fair_clear suite "$2"
+				echo "gpu.sh: BUSY no room on $(hostname) for the $3 after $((now - t0)) s ($why); job given back" >&2; return 75
+			fi
+		fi
+		[ -n "$said" ] || echo "gpu.sh: staged on $(hostname); waiting for $why before the next ~$1 s" >&2; said=1
+		sleep "${GPU_FAIR_POLL_S:-3}"
 	done
 	[ -z "$said" ] || echo "gpu.sh: goes on after $(($(date +%s) - t0)) s" >&2
+}
+# ~/gpu/.jobs/<pid>: "<run|room|wait> <since> <real-time 0|1> <need_gb> <hard end, 0 = none>", one per suite that runs or waits at
+# the gate: room = for CPU or memory, wait = for a GPU job or a real-time suite. gpu_heal.sh ends a job past its hard end.
+job_note() { mkdir -p "$HOME/gpu/.jobs"; echo "$*" > "$HOME/gpu/.jobs/.$$" && mv -f "$HOME/gpu/.jobs/.$$" "$HOME/gpu/.jobs/$$"; } 2>/dev/null
+job_unnote() { rm -f "$HOME/gpu/.jobs/$$"; }
+# jobs_live: "<pid> <record>" of every other live job.
+jobs_live() {
+	local f p l
+	for f in "$HOME"/gpu/.jobs/*; do
+		[ -e "$f" ] || continue
+		p=${f##*/}; kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
+		l=; read -r l 2>/dev/null < "$f"; [ "$p" = "$$" ] || [ -z "$l" ] || echo "$p $l"
+	done
+}
+# jobs_active: how many other jobs really run (.jobs, and .running for captures and older copies of this script).
+jobs_active() {
+	local f p
+	{ jobs_live | awk '$2 == "run" {print $1}'
+	  for f in "$HOME"/gpu/.running/*; do p=${f##*/}; [ "$p" = "$$" ] || ! kill -0 "$p" 2>/dev/null || echo "$p"; done
+	} | sort -u | grep -c .
+}
+# jobs_short <seconds>: does a staged job wait that long for CPU or memory? Then another offer would only wait behind it.
+jobs_short() { jobs_live | awk -v n="$(date +%s)" -v s="$1" '$2 == "room" && n - $3 >= s {f = 1} END {exit !f}'; }
+jobs_rt() { jobs_live | awk '$4 == 1 {if ($2 == "run") r = 1; else w = 1} END {print (r ? "run" : w ? "wait" : "")}'; }
+# gate_take <import|run> <need_gb> <limit_s>: starts the process if the box has room now, else says why in $gate_why ($gate_room=1:
+# CPU or memory). Check and start are one step under adapt.lock. Memory is what is free less what jobs of the last two
+# minutes have yet to take (their need, fading), against the reserve plus this job's own need. A real-time suite starts below
+# rt_busy running jobs; others stop there while one runs, and one below while one waits, or it would never get its turn.
+gate_take() {
+	local kind=$1 need=$2 limit=$3 now av act fade avail res=${reserve:-4} rs me=0
+	now=$(date +%s); gate_why= gate_room=
+	[ "$kind" != run ] || me=${rt:-0}
+	exec 5>>"$HOME/gpu/adapt.lock"
+	flock -w 20 5 || { exec 5>&-; gate_why="the admission lock"; return 1; }
+	act=$(jobs_active)
+	if av=$(adapt_check "${cost:-1}" 1); then
+		case $av in refuse*) gate_why="CPU room (${av#refuse })" gate_room=1 ;; esac
+	elif [ "$act" -ge "${slots:-1}" ]; then gate_why="one of $act jobs to end (no load sample)" gate_room=1; fi
+	if [ -z "$gate_why" ]; then
+		fade=$(jobs_live | awk -v n="$now" '$2 == "run" && n - $3 < 120 {s += $5 * (1 - (n - $3) / 120)} END {printf "%d", s + 0.99}')
+		avail=${GPU_FAKE_AVAIL_GB:-$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)}
+		[ $((avail - fade)) -ge $((res + need)) ] || gate_why="memory ($avail GB free, $fade of it for jobs just started; needs $need + $res)" gate_room=1
+	fi
+	if [ -z "$gate_why" ]; then
+		if [ "$me" = 1 ]; then
+			[ "$act" -lt "${rt_busy:-3}" ] || gate_why="fewer than ${rt_busy:-3} jobs beside a real-time suite ($act run)"
+			[ -n "$gate_why" ] || flock -n "$HOME/gpu/.gpu" true || gate_why="a light GPU job (Chrome)"
+		elif rs=$(jobs_rt); [ -n "$rs" ] && [ "$act" -ge $((${rt_busy:-3} - ($([ "$rs" = wait ] && echo 1 || echo 0)))) ]; then
+			gate_why="a real-time suite ($act jobs run)"
+		fi
+	fi
+	if [ -z "$gate_why" ]; then
+		adapt_started; job_note run "$now" "$me" "$need" "$([ "$limit" = 0 ] && echo 0 || echo $((now + limit)))"
+		adapt_log "gate-$kind" "$av" "$act" "${project:-}"
+	fi
+	exec 5>&-
+	[ -z "$gate_why" ]
+}
+# cap_dir <mb> <file or dir> <command...>: once a log there passes that size (0 = no limit) it runs the command with a message as
+# its last argument (the command ends the job) and cuts the file back. Runs until killed. A script error in a loop wrote
+# 38.7 GB of log on 2026-12-22.
+cap_dir() {
+	local mb=$1 d=$2 f; shift 2
+	[ "$mb" != 0 ] || return 0
+	while sleep "${GPU_LOG_POLL_S:-10}"; do
+		f=$(find "$d" -type f -size +"$mb"M -print -quit 2>/dev/null); [ -n "$f" ] || continue
+		"$@" "this job wrote more than $mb MB to ${f##*/} (GPU_LOG_MAX_MB, 0 = no limit); ended"
+		truncate -s "$mb"M "$f"; return 0
+	done
 }
 # fair_pos: one line per live exclusive ticket (position, age, state) and the suite offers waiting.
 fair_pos() {
@@ -1493,11 +1601,28 @@ PY
 #           took a few at once, refused the next for their charge, and then held to the low limit until the charge had expired.
 #   admit when used + cost <= limit. The memory gate (reserve + learned need) and the real-time guards stay as they are.
 # cpu_pct/gpu_pct come from the newest ~/gpu/util.tsv row (util_sample.sh, cron) when under 3 minutes old, else load1.
+#   2026-12-23: the CPU is read live (adapt_cpu) where two readings 10-60 s apart exist: the ramp is then 45 s. Jobs count as
+#           running, not as seats taken. CPU pressure refuses only from 50% measured CPU on (GPU_ADAPT_PSI_CPU_MIN): staging02
+#           refused 160 offers an hour for it at 12-31% CPU, because "some" also counts bursts.
 # It prints "<admit|refuse|static> <used> <limit> <threads> <reason>"; it returns 1 (static decides) when the box
 # cannot be sampled. <mode> (1 or log) names the hysteresis state file, so log mode never moves the live one.
 # GPU_FAKE_THREADS/LOAD/CPU/GPU/PSI ("cpu io mem")/NOW stand in for the box in tests.
+# adapt_cpu: percent of the CPU in use since a reading 10-60 s ago (~/gpu/adapt.cpu: two lines "<epoch> <busy> <total>").
+adapt_cpu() {
+	local f=~/gpu/adapt.cpu now b= a= t0= b0= a0= t1= b1= a1=
+	now=${GPU_FAKE_NOW:-$(date +%s)}
+	read -r b a < <(awk '$1 == "cpu" {for (i = 2; i <= 9; i++) t += $i; printf "%.0f %.0f\n", t - $5 - $6, t; exit}' "${GPU_PROC_STAT:-/proc/stat}" 2>/dev/null)
+	[ -n "$a" ] || return 1
+	{ read -r t0 b0 a0; read -r t1 b1 a1; } 2>/dev/null < "$f"
+	if [ -z "$t1" ] || [ $((now - t1)) -ge 10 ]; then
+		printf '%s\n' "${t1:-0} ${b1:-0} ${a1:-0}" "$now $b $a" > "$f.$BASHPID" && mv -f "$f.$BASHPID" "$f"
+		t0=${t1:-0} b0=${b1:-0} a0=${a1:-0}
+	fi
+	[ $((now - t0)) -ge 10 ] && [ $((now - t0)) -le 60 ] && [ "$a" -gt "$a0" ] && [ "$b" -ge "$b0" ] || return 1
+	echo $((100 * (b - b0) / (a - a0)))
+}
 adapt_sample() {
-	local thr load cpu=- gpu=- vram=- ns=${GPU_FAKE_SUITES:--} row t c g vu vt n now
+	local thr load cpu=- gpu=- vram=- ns=${GPU_FAKE_SUITES:--} row t c g vu vt n now live=0
 	thr=${GPU_FAKE_THREADS:-$(nproc 2>/dev/null)}
 	load=${GPU_FAKE_LOAD:-$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)}
 	[[ $thr =~ ^[0-9]+$ && $thr -gt 0 && $load =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
@@ -1510,26 +1635,32 @@ adapt_sample() {
 				[[ $vu =~ ^[0-9]+$ && $vt =~ ^[0-9]+$ ]] && (( vt > 0 )) && vram=$(( 100 * vu / vt ))
 				[[ $n =~ ^[0-9]+$ ]] && ns=$n; }
 		fi
+		if [ -z "${GPU_FAKE_THREADS:-}" ] || [ -n "${GPU_PROC_STAT:-}" ]; then
+			c=$(adapt_cpu) && cpu=$c live=1
+			[ ! -d ~/gpu/.jobs ] || ns=$(jobs_active)
+		fi
 	fi
-	echo "$thr $load $cpu $gpu $vram $ns"
+	echo "$thr $load $cpu $gpu $vram $ns $live"
 }
 # adapt_psi: the first pressure over its limit ("psi-io=52%"), or nothing. A kernel without PSI limits nothing.
-adapt_psi() {
+adapt_psi() { # [measured cpu %]
 	local c i m
 	if [ -n "${GPU_FAKE_THREADS:-}" ]; then read -r c i m <<<"${GPU_FAKE_PSI:-0 0 0}"
 	else read -r c i m < <(for k in cpu io memory; do awk -v v=0 '$1 == "some" {sub("avg60=", "", $3); v = $3} END {printf "%s ", v}' "/proc/pressure/$k" 2>/dev/null || printf '0 '; done; echo); fi
-	awk -v c="$c" -v i="$i" -v m="$m" -v lc="${GPU_ADAPT_PSI_CPU:-25}" -v li="${GPU_ADAPT_PSI_IO:-40}" -v lm="${GPU_ADAPT_PSI_MEM:-10}" 'BEGIN {
-		if (m + 0 >= lm + 0) printf "psi-mem=%d%%", m; else if (i + 0 >= li + 0) printf "psi-io=%d%%", i; else if (c + 0 >= lc + 0) printf "psi-cpu=%d%%", c }'
+	awk -v c="$c" -v i="$i" -v m="$m" -v lc="${GPU_ADAPT_PSI_CPU:-25}" -v li="${GPU_ADAPT_PSI_IO:-40}" -v lm="${GPU_ADAPT_PSI_MEM:-10}" -v cpu="${1:--}" -v cmin="${GPU_ADAPT_PSI_CPU_MIN:-50}" 'BEGIN {
+		if (m + 0 >= lm + 0) printf "psi-mem=%d%%", m; else if (i + 0 >= li + 0) printf "psi-io=%d%%", i; else if (c + 0 >= lc + 0 && (cpu == "-" || cpu + 0 >= cmin + 0)) printf "psi-cpu=%d%%", c }'
 }
-adapt_check() { # <cost> <mode 1|log>
-	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram ns now recent closed=0 st v psi
+# The starts it charges are ~/gpu/adapt.starts (processes started), or adapt.seats for an offer (jobs let in since).
+adapt_check() { # <cost> <mode 1|log> [starts|seats]
+	local cost=${1:-1} mode=${2:-log} s thr load cpu gpu vram ns live now recent closed=0 st v psi ramp=${GPU_ADAPT_RAMP_S:-90}
 	s=$(adapt_sample) || { echo "static - - - no-sample"; return 1; }
-	read -r thr load cpu gpu vram ns <<<"$s"
+	read -r thr load cpu gpu vram ns live <<<"$s"
+	[ "$live" != 1 ] || [ "$ramp" -le "${GPU_ADAPT_RAMP_LIVE_S:-45}" ] || ramp=${GPU_ADAPT_RAMP_LIVE_S:-45}
 	now=${GPU_FAKE_NOW:-$(date +%s)}
 	st=~/gpu/adapt.$mode.closed
 	[ -e "$st" ] && closed=1
-	recent=$(awk -v n="$now" -v r="${GPU_ADAPT_RAMP_S:-90}" '$1 > n - r' ~/gpu/adapt.starts 2>/dev/null | wc -l)
-	psi=$(adapt_psi)
+	recent=$(awk -v n="$now" -v r="$ramp" '$1 > n - r' ~/gpu/"adapt.${3:-starts}" 2>/dev/null | wc -l)
+	psi=$(adapt_psi "$cpu")
 	v=$(awk -v psi="$psi" -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v gpu="$gpu" -v vram="${vram:--}" -v cost="$cost" -v recent="$recent" -v closed="$closed" -v ns="$ns" -v smin="${GPU_ADAPT_START_MIN:-0.5}" \
 		-v hi="${GPU_ADAPT_HI:-85}" -v lo="${GPU_ADAPT_LO:-80}" -v gmax="${GPU_ADAPT_GPU_MAX:-95}" -v vmax="${GPU_ADAPT_VRAM_MAX:-90}" 'BEGIN {
 		used = (cpu != "-") ? cpu * thr / 100 : ld + 0
@@ -1551,15 +1682,15 @@ adapt_check() { # <cost> <mode 1|log>
 adapt_room() {
 	local s thr load cpu gpu vram ns
 	s=$(adapt_sample) || return 1
-	read -r thr load cpu gpu vram ns <<<"$s"
-	[ -z "$(adapt_psi)" ] || { echo 0; return; }
+	read -r thr load cpu gpu vram ns _ <<<"$s"
+	[ -z "$(adapt_psi "$cpu")" ] || { echo 0; return; }
 	awk -v thr="$thr" -v ld="$load" -v cpu="$cpu" -v cost="${1:-1}" -v hi="${GPU_ADAPT_HI:-85}" 'BEGIN {
 		used = (cpu != "-") ? cpu * thr / 100 : ld + 0
 		r = int((thr * hi / 100 - used) / cost); print (r > 0 ? r : 0) }'
 }
 # adapt_started: a job starts now (the ramp term above); the file keeps its last 200 starts.
-adapt_started() {
-	local f=~/gpu/adapt.starts
+adapt_started() { # [starts|seats]
+	local f=~/gpu/adapt.${1:-starts}
 	echo "${GPU_FAKE_NOW:-$(date +%s)}" >> "$f"
 	[ "$(wc -l < "$f")" -le 400 ] || { tail -n 200 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"; }
 }
@@ -1999,7 +2130,11 @@ flock -n -s 9 || { echo "BUSY a GPU job is running"; exit 0; }
 # count decides and ~/gpu/admit.tsv records what adaptive would have done; 1 = slots up to GPU_ADAPT_CEIL and the live
 # headroom decides (a box it cannot sample falls back to the static count).
 adapt=${GPU_ADAPT_MODE:-0} ceil=${GPU_ADAPT_CEIL:-$slots} cost=${GPU_ADAPT_COST:-1} scan=$slots
-[ "$adapt" = 1 ] && [ "$ceil" -gt "$slots" ] && scan=$ceil
+if [ "$adapt" = 1 ]; then
+	if [ "$ceil" = 0 ]; then scan=1000; elif [ "$ceil" -gt "$slots" ]; then scan=$ceil; fi
+fi
+# In mode 1 every refusal goes to admit.tsv with its reason, so an idle box can be explained afterwards.
+refused() { [ "$adapt" != 1 ] || adapt_log - "refuse - - - $1" "${busy:-$scan}" "$project"; }
 slot=
 for n in $(seq 1 "$scan"); do
 	exec {f}>>"suite.$n.lock"
@@ -2008,16 +2143,21 @@ for n in $(seq 1 "$scan"); do
 done
 if [ -z "$slot" ]; then
 	[ "$adapt" = log ] && adapt_log full "$(adapt_check "$cost" log)" "$scan" "$project"
-	echo "BUSY all $scan suite slots"; exit 0
+	refused "slots=$scan"; echo "BUSY all $scan suite slots"; exit 0
 fi
 # Real-time suites (rt=1, REALTIME_SUITES on dev02): at most rt_max at once (rt.N.lock on fd 6, held like the slot), and
 # only while fewer than rt_busy other jobs run here; while one runs, other jobs stop at rt_busy too (a full box stalled
 # the real-time runner 90-165 ms, 2026-11-13).
-busy=0; for n in $(seq 1 "$scan"); do [ "$n" = "$slot" ] && continue; exec {g}>>"suite.$n.lock"; flock -n "$g" || busy=$((busy+1)); exec {g}>&-; done
+# Mode 1 (2026-12-23) counts the jobs that run, not the seats: a staged job that waits for an import or for room uses nothing.
+if [ "$adapt" = 1 ]; then busy=$(jobs_active); else
+	busy=0; for n in $(seq 1 "$scan"); do [ "$n" = "$slot" ] && continue; exec {g}>>"suite.$n.lock"; flock -n "$g" || busy=$((busy+1)); exec {g}>&-; done
+fi
 # The check and the start it counts are one step under adapt.lock: a shard's burst of offers sees each other's starts.
 if [ "$adapt" = 1 ]; then
 	exec 5>>adapt.lock; flock -w 20 5
-	if av=$(adapt_check "$cost" 1); then
+	# Staged jobs that already wait for room get it first (gate_take); one more upload would only wait behind them.
+	if jobs_short "${GPU_ROOM_WAIT_S:-25}"; then exec 5>&-; refused staged-wait; echo "BUSY adaptive: staged jobs already wait for room here ($busy run)"; exit 0; fi
+	if av=$(adapt_check "$cost" 1 seats); then
 		case $av in refuse*) exec 5>&-; adapt_log - "$av" "$busy" "$project"; echo "BUSY adaptive: $busy jobs run here, load $av"; exit 0 ;; esac
 	elif [ "$slot" -gt "$slots" ]; then exec 5>&-; echo "BUSY all $slots suite slots (no load sample: the static count holds)"; exit 0; fi
 fi
@@ -2025,10 +2165,13 @@ exec 6>/dev/null
 if [ "$rt" = 1 ]; then
 	got=
 	for n in $(seq 1 "$rt_max"); do exec 6>>"rt.$n.lock"; if flock -n 6; then got=$n; break; fi; exec 6>/dev/null; done
-	[ -n "$got" ] || { fair_mark suite "$who" realtime; echo "BUSY $rt_max real-time suites already run here"; exit 0; }
-	[ "$busy" -lt "$rt_busy" ] || { fair_mark suite "$who" realtime; echo "BUSY $busy jobs run here; a real-time suite starts below $rt_busy"; exit 0; }
+	[ -n "$got" ] || { fair_mark suite "$who" realtime; refused realtime; echo "BUSY $rt_max real-time suites already run here"; exit 0; }
+	# In mode 1 the gate before its start waits for that (share_take), and the others make room for it.
+	[ "$adapt" = 1 ] || [ "$busy" -lt "$rt_busy" ] || { fair_mark suite "$who" realtime; echo "BUSY $busy jobs run here; a real-time suite starts below $rt_busy"; exit 0; }
 	exec 4>>.gpu; flock -n 4 || { echo "BUSY a light GPU job (Chrome) runs here; a real-time suite waits"; exit 0; }; exec 4>&-
-elif [ "$busy" -ge "$rt_busy" ]; then
+elif [ "$adapt" = 1 ] && [ "$busy" -ge "$rt_busy" ] && [ -n "$(jobs_rt)" ]; then
+	fair_mark suite "$who" realtime; refused realtime; echo "BUSY a real-time suite runs here; at most $rt_busy jobs beside it"; exit 0
+elif [ "$adapt" != 1 ] && [ "$busy" -ge "$rt_busy" ]; then
 	for n in $(seq 1 "$rt_max"); do exec {g}>>"rt.$n.lock"; if ! flock -n "$g"; then exec {g}>&-; fair_mark suite "$who" realtime; echo "BUSY a real-time suite runs here; at most $rt_busy jobs beside it"; exit 0; fi; exec {g}>&-; done
 fi
 wsid=
@@ -2038,16 +2181,17 @@ for v in $(seq 1 "$variants"); do
 	if flock -n 7; then wsid=$w; break; fi
 	exec 7>&-
 done
-[ -n "$wsid" ] || { fair_mark suite "$who" copies; echo "BUSY $variants copies of $project are already running here"; exit 0; }
+[ -n "$wsid" ] || { fair_mark suite "$who" copies; refused "copies=$variants"; echo "BUSY $variants copies of $project are already running here"; exit 0; }
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge $((reserve + min_gb)) ] || {
+	refused "memory=${avail}GB,needs=$min_gb+$reserve"
 	total=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)
 	echo "BUSY only $avail GB free; this job needs $min_gb GB (its recent peaks) and the box keeps $reserve GB$([ "$total" -lt $((reserve + min_gb)) ] && echo ". It can NEVER fit here ($total GB in total): lower GPU_SUITE_RESERVE_GB or send it to a bigger box")"; exit 0; }
 # The start counts only once nothing below can refuse it any more: offers refused for memory, copies or real-time suites
 # used to count as starts for the whole ramp and closed the box. adapt.lock (fd 5) is held from the check to here.
-[ "$adapt" = 1 ] && { adapt_started; exec 5>&-; }
+[ "$adapt" = 1 ] && { adapt_started seats; adapt_log seat "${av:-admit}" "$busy" "$project"; exec 5>&-; }
 printf '%s\n' "$who" > "suite.$slot.who"
-trap ': > ~/gpu/suite.'"$slot"'.who; plan_unnote; fair_clear suite "$who"' EXIT
+trap ': > ~/gpu/suite.'"$slot"'.who; plan_unnote; job_unnote; fair_clear suite "$who"' EXIT
 plan_note "${GPU_EST_S:-300}"
 # game.sh's parse pass lists scripts with `git ls-files`, which leaves out untracked
 # files. The copy has no .git, so dev02 sends its list and this answers with it;
@@ -2063,7 +2207,8 @@ fair_clear suite "$who"
 # The box's lock is free again while dev02 stages the tree; share_take gets it back for the import and for the run.
 share_park
 echo "OK $wsid"
-read -r go mode sibs || exit 0
+# An upload that never ends must not keep the seat (GPU_GO_WAIT_S, 3600).
+read -r -t "${GPU_GO_WAIT_S:-3600}" go mode sibs || exit 0
 [ "$go" = go ] || exit 0
 list="$HOME/gpu/suite/$wsid.ls-files"
 rm -f "$list"
@@ -2105,19 +2250,39 @@ export PATH=$HOME/gpu/suite/.shim:$PATH
 # All suites on a box share gpu-suites.slice; its MemoryMax is what they use now plus what the box has
 # free beyond its reserve, so together they leave the reserve alone (the laptop owner's 4 GB).
 scg=$(systemctl --user show gpu-suites.slice -p ControlGroup --value 2>/dev/null)
-cur=$(cat "/sys/fs/cgroup$scg/memory.current" 2>/dev/null || echo 0)
-cap=$(( ${cur:-0} / 1048576 + $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo) - reserve * 1024 ))
+slice_cap() { # sets the slice's MemoryMax from what is free now; 1 = the reserve does not leave this job its min_gb
+	cur=$(cat "/sys/fs/cgroup$scg/memory.current" 2>/dev/null || echo 0)
+	cap=$(( ${cur:-0} / 1048576 + $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo) - reserve * 1024 ))
+	[ "$cap" -ge $(( ${cur:-0} / 1048576 + min_gb * 1024 )) ] || return 1
+	systemctl --user set-property --runtime gpu-suites.slice MemoryMax="${cap}M" 2>/dev/null
+	return 0
+}
 # The owner's own use can grow between the start gate and here. Lowering MemoryMax under what the suites already use makes
 # the kernel OOM-kill them (21 of 39 shard jobs on the laptop, rc=143 with no output, 2026-11-14), and a silent floor of
 # 1 GB did the same. So when the reserve no longer leaves this job its min_gb above current use, say so and give the job
 # back (exit 75 = not taken, heavy queues it elsewhere); the cap is never set below what runs now.
-if [ "$cap" -lt $(( ${cur:-0} / 1048576 + min_gb * 1024 )) ]; then
+# In mode 1 the job waits for the memory at its gate instead (gate_take).
+if ! slice_cap && [ "${GPU_ADAPT_MODE:-0}" != 1 ]; then
 	echo "gpu.sh: BUSY memory squeezed on $(hostname): suites use $(( ${cur:-0} / 1048576 )) MB, the box would drop under its ${reserve} GB reserve; job given back" >&2
 	exit 75
 fi
-systemctl --user set-property --runtime gpu-suites.slice MemoryMax="${cap}M" 2>/dev/null
-# in_slice <command...>: runs it in its own scope in that slice, capped at max_gb, without swap.
-in_slice() { systemd-run --user --scope --quiet --collect --slice=gpu-suites.slice -p MemoryMax="${max_gb}G" -p MemorySwapMax=0 -- "$@"; }
+# in_slice <command...>: runs it in its own scope in that slice, capped at max_gb, without swap. $unit names the scope, so that
+# job_flood can end exactly this job.
+unit= flood=$HOME/gpu/suite/$wsid.flood; rm -f "$flood"
+in_slice() { slice_cap || :; systemd-run --user --scope --quiet --collect ${unit:+--unit="$unit"} --slice=gpu-suites.slice -p MemoryMax="${max_gb}G" -p MemorySwapMax=0 -- "$@"; }
+# job_flood <message>: this job's output passed GPU_LOG_MAX_MB; keep the reason and end its scope.
+job_flood() {
+	[ ! -e "$flood" ] || return 0
+	echo "gpu.sh: $*" > "$flood"
+	systemctl --user kill -s TERM "$unit.scope" 2>/dev/null; sleep 3; systemctl --user kill -s KILL "$unit.scope" 2>/dev/null
+}
+# log_watch <file or dir>: cap_dir in the background (pid in $lw); it holds none of this job's locks and not its ssh channel.
+log_watch() {
+	( for h in "${f:-}" "${il:-}" "${itl:-}" "${isl:-}"; do [ -z "$h" ] || exec {h}>&-; done
+	  cap_dir "${GPU_LOG_MAX_MB:-200}" "$1" job_flood ) </dev/null >/dev/null 2>&1 5>&- 6>&- 7>&- 9>&- &
+	lw=$!
+}
+log_unwatch() { { kill "$lw"; wait "$lw"; } 2>/dev/null; }
 # The class cache stays here between runs; a stale one reads as "Identifier not declared".
 if [ "$kind" != tool ]; then
 ilog=$HOME/gpu/suite/$wsid.import.log
@@ -2247,7 +2412,9 @@ if [ "$ireuse" != 0 ] && [ "$(head -1 "$istamp" 2>/dev/null)" = "$tkey" ] && [ !
 	idone=1; echo "gpu.sh: import skipped in $wsid on $(hostname): its .godot is already the import of this tree" | tee "$ilog" >&2
 fi
 if [ "$idone" = 0 ]; then
-mkdir -p .godot/imported; rm -f "$istamp"; : > "$imark"
+# The incomplete marker goes on when the import starts (import_once): set here, a job that only waited made its good copy
+# useless to link from, and the others of its game took it for a cold one (2026-12-23).
+mkdir -p .godot/imported; rm -f "$istamp"; [ "${n:-0}" = 0 ] || : > "$imark"
 it0=$(date +%s)
 exec {itl}>>"$HOME/gpu/suite/import.$ikey.$tkey.lock"
 while ! flock -n "$itl"; do
@@ -2257,7 +2424,6 @@ done
 import_clone && idone=1
 fi
 if [ "$idone" = 0 ]; then
-: > "$imark"
 # Cold (no complete workspace of the game yet): one import per game at a time. A waiter goes on as soon as the running
 # cold import completes, linking its outputs. 2026-11-29: past the wait the job is given back, never imported beside.
 exec {il}>>"$HOME/gpu/suite/import.$ikey.lock"
@@ -2273,7 +2439,10 @@ fi
 # 2026-11-29: a host-wide slot count caps imports across all projects: GPU_IMPORT_SLOTS at a time (default 4, 0 = no
 # cap; 2026-12-15: a fifth of the box's CPUs when that is more, 8 on PH's 40), each slot a suite/importslot.<n>.lock,
 # waited for up to GPU_IMPORT_LOCK_WAIT s like the locks above. The slot fd is held until the import ends.
+# 2026-12-23: in adaptive mode 1 there is no such count: each import passes the gate (share_take), where the box's CPU and
+# memory decide. The 8 slots held ph at 45% CPU with 43 jobs waiting.
 icpu=$(( $(nproc 2>/dev/null || echo 4) / 5 )); [ "$icpu" -gt 4 ] || icpu=4
+[ "${GPU_ADAPT_MODE:-0}" != 1 ] || icpu=0
 islots=${GPU_IMPORT_SLOTS:-$icpu}; isl=
 if [ "$islots" != 0 ]; then
 	while [ -z "$isl" ]; do
@@ -2296,10 +2465,14 @@ if [ -n "$isd" ]; then
 fi
 # One godot import under the box's lock; between two of them a waiting GPU job gets its start.
 import_once() {
-	share_take "${GPU_IMPORT_EST_S:-300}" "$who"
-	in_slice nice -n 5 timeout "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
+	share_take "${GPU_IMPORT_EST_S:-300}" "$who" import "$(( min_gb > 2 ? min_gb : 2 ))" "$itimeout" || exit 75
+	: > "$imark"
+	unit=gpu-job-$$-$RANDOM; : > "$ilog"; log_watch "$ilog"
+	in_slice nice -n 5 timeout -k 30 "$itimeout" "$GODOT" --headless --path . --import >"$ilog" 2>&1 </dev/null 6>&- 7>&- 9>&- {f}>&- {il}>&- {itl}>&-
 	irc=$?
+	log_unwatch
 	share_park
+	if [ -s "$flood" ]; then cat "$flood" >&2; tail -n 3 "$ilog" | cut -c1-300 >&2; echo "__GPU_SUITE_RC=67"; exit 0; fi
 }
 while :; do
 	itry=$((itry + 1))
@@ -2348,9 +2521,10 @@ if [ "$kind" = godot ]; then set -- "$GODOT" "$@"; elif [ "$kind" = tool ]; then
 # The job runs under a small bash in the same scope that reports the scope's peak memory and CPU time
 # when it ends (the numbers SUITE_SLOTS/SUITE_MAX_GB are tuned from): a "__GPU_STATS" line for dev02 and
 # a row in ~/gpu/suite/stats.tsv here. timeout's TERM is passed on to the job.
-share_take "${GPU_EST_S:-300}" "$who"
-t0=$(date +%s)
-in_slice nice -n 5 timeout "$limit" bash -c '
+share_take "${GPU_EST_S:-300}" "$who" run "$min_gb" "$limit" || exit 75
+t0=$(date +%s) out=0 outmax=$(( ${GPU_LOG_MAX_MB:-200} * 1048576 ))
+unit=gpu-job-$$-$RANDOM; log_watch .godot/test-logs
+in_slice nice -n 5 timeout -k 30 "$limit" bash -c '
 	cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
 	trap "kill -TERM \$c 2>/dev/null" TERM INT HUP
 	"$@" & c=$!
@@ -2359,14 +2533,22 @@ in_slice nice -n 5 timeout "$limit" bash -c '
 	pk=$(cat "$cg/memory.peak" 2>/dev/null || echo 0); us=$(awk "/^usage_usec/ {print \$2}" "$cg/cpu.stat" 2>/dev/null)
 	ok=$(awk "/^oom_kill / {print \$2}" "$cg/memory.events" 2>/dev/null)
 	echo "__GPU_STATS peak_mb=$((pk / 1048576)) cpu_s=$(( ${us:-0} / 1000000 )) oom_kill=${ok:-0}"
-	exit $rc' _ "$@" </dev/null 6>&- 7>&- 9>&- {f}>&- 2>&1 | while IFS= read -r line; do
+	exit $rc' _ "$@" </dev/null 6>&- 7>&- 9>&- {f}>&- 2>&1 | while IFS= read -r -n 1000000 line; do
 		if [[ $line == __GPU_STATS* ]]; then
 			line="$line wall_s=$(( $(date +%s) - t0 ))"
 			printf '%s\t%s\t%s\t%s\n' "$(date +%FT%T)" "$wsid" "${line#__GPU_STATS }" "$*" >> "$HOME/gpu/suite/stats.tsv"
 		fi
 		printf '%s\n' "$line"
+		out=$((out + ${#line} + 1))
+		if [ "$outmax" != 0 ] && [ "$out" -gt "$outmax" ]; then
+			job_flood "this job printed more than ${GPU_LOG_MAX_MB:-200} MB (GPU_LOG_MAX_MB, 0 = no limit); ended. It repeated: ${line:0:200}"; break
+		fi
 	done
 rc=${PIPESTATUS[0]}
+log_unwatch
+# rc 67: ended for its output, 124: for its time (timeout -k gives 137 when the job ignored TERM). Neither is worth a retry elsewhere.
+if [ -s "$flood" ]; then rc=67; cat "$flood"; rm -f "$flood"
+elif { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then rc=124; echo "gpu.sh: ended after its time limit of $limit s on $(hostname)"; fi
 # kind=tool: the files the job wrote (newer than the stamp), for dev02 to copy back. Not addons (but an addon's native/bin,
 # which dev02 takes only from its native build.sh job), .godot, .git. find does not follow the links to sibling addons.
 if [ "$kind" = tool ]; then
@@ -2398,7 +2580,7 @@ slots=$1 guard=$2 reserve=$3 need=$4 adapt=$5 cost=$6; free=0; state=ok
 # 2026-12-05: a dead disk under ~/gpu (PH sdb I/O errors) made every lock open fail, which read as state gpu, 0/64
 # slots and blank running lines. A failing write probe is state io: the box is out, not busy.
 : >> .lock 2>/dev/null || { echo "0 $slots 0 io"; exit 0; }
-for n in $(seq 1 "$slots"); do exec {f}>>"suite.$n.lock"; flock -n "$f" && free=$((free+1)); exec {f}>&-; done
+for n in $(seq 1 "$slots"); do [ -e "suite.$n.lock" ] || { free=$((free+1)); continue; }; exec {f}>>"suite.$n.lock"; flock -n "$f" && free=$((free+1)); exec {f}>&-; done
 avail=$(awk '"'"'/MemAvailable/ {print int($2/1048576)}'"'"' /proc/meminfo)
 # Free slots the memory beyond the reserve can also feed (a suite needs ~need GB to start).
 room=$(( (avail - reserve) / need )); [ "$room" -ge 0 ] || room=0
@@ -2407,6 +2589,7 @@ room=$(( (avail - reserve) / need )); [ "$room" -ge 0 ] || room=0
 if [ "$adapt" = 1 ] && [ "$state" = ok ] && cpu_room=$(adapt_room "$cost") && [ "$free" -gt "$cpu_room" ]; then
 	free=$cpu_room; [ "$free" = 0 ] && state=cpu
 fi
+if [ "$adapt" = 1 ] && [ "$state" = ok ] && jobs_short "${GPU_ROOM_WAIT_S:-25}"; then free=0 state=cpu; fi
 exec 9>>.lock; flock -n -s 9 || state=gpu
 [ $state = ok ] && ! flock -n .gate true && state=gate
 if [ "${GPU_PLAN:-0}" = 1 ]; then [ $state != ok ] || plan_fits 60 || state=reserved
@@ -2700,7 +2883,7 @@ offer_on() {
 		exit 75
 	fi
 	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_EST_S=$(learned_est_s "$*") GPU_IMPORT_EST_S=${GPU_IMPORT_EST_S:-300} $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
-		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-5400}" "${UW_KIND:-game}" \
+		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-$(learned_limit_s "$*")}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID
 	# bash closes the coproc fds when it reaps the ssh; a dup survives that, so the last read cannot hit EBADF.
@@ -3853,8 +4036,8 @@ case "${1:-}" in
 					END { if (!n) { printf \"%-10s no samples (gpu.sh util-install %s)\n\", box, box; exit }
 						printf \"%-10s cpu %d%% avg %d%% p95 | load/thr %d%% avg %d%% p95 (%d thr) | gpu %s | vram %s | ram %d%% avg %d%% p95, free min %.0f/%.0f GB | suites %.1f avg %d max | excl %d min | %d samples\n\",
 							box, nc ? cs / nc : 0, p95(C, nc), ls / n, p95(L, n), thr, ng ? sprintf(\"%d%% avg %d%% p95\", gs / ng, p95(G, ng)) : \"-\", nv ? sprintf(\"%d%% avg %d%% p95\", vs / nv, p95(V, nv)) : \"-\", rs / n, p95(R, n), mn, tot, ss / n, sm, ex, n }"
-				awk -F"\t" -v since="$since" "\$1 >= since { n++; if (\$3 == \"full\" && \$4 ~ /^admit/) x++; if (\$3 == \"admit\" && \$4 ~ /^refuse/) f++; if (\$3 == \"-\") r++ }
-					END { if (n) printf \"           admission: %d decisions, adaptive would add %d, would refuse %d; adaptive refused %d\n\", n, x, f, r }" ~/gpu/admit.tsv 2>/dev/null; true' ||
+				awk -F"\t" -v since="$since" "\$1 >= since { n++; if (\$3 == \"full\" && \$4 ~ /^admit/) x++; if (\$3 == \"admit\" && \$4 ~ /^refuse/) f++; if (\$3 == \"-\") r++; if (\$3 ~ /^gate/ && \$4 ~ /^refuse/) g++ }
+					END { if (n) printf \"           admission: %d decisions, adaptive would add %d, would refuse %d; adaptive refused %d, staged jobs waited for room %d min\n\", n, x, f, r, g }" ~/gpu/admit.tsv 2>/dev/null; true' ||
 				echo "$b (unreachable)"
 		done
 		;;
@@ -3972,7 +4155,7 @@ case "${1:-}" in
 			run_release "$project" "${xrun[@]}" -- "${drv[@]}" -- "$@"
 			return
 		fi
-		remote_run bash -c "$RUN_WATCH" run-watch "${GPU_PARSE_WINDOW:-120}" "$REMOTE_HOME/gpu/run.$project.log" "$RUN_ERR_RE" \
+		remote_run bash -c "$RUN_WATCH" run-watch "${GPU_PARSE_WINDOW:-120}:${GPU_LOG_MAX_MB:-200}" "$REMOTE_HOME/gpu/run.$project.log" "$RUN_ERR_RE" \
 			timeout -k 15 "${GPU_TIMEOUT:-1800}" "${xrun[@]}" \
 			"$REMOTE_HOME/gpu/bin/godot" --path "$REMOTE_HOME/$REMOTE_ROOT/$project" \
 			"${drv[@]}" "$@"
