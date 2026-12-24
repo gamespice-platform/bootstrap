@@ -88,7 +88,7 @@ Set `GS_GIT_BASE` to clone from somewhere other than GitHub.
 
 You need no server and no downloads. Every game plays offline when no dedicated server is attached (Fatal Contact gives you bots on a map, other games a map and a timer). You need Godot 4.7 on `PATH`, `GODOT` pointing at it, or `./bootstrap.sh --get-godot` (`.\bootstrap.ps1 -GetGodot`), which downloads the latest stable release.
 
-To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed.
+To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed. Add `-DebugBuild` on Windows (`--debug-build` before `--export` on Linux) for a debug build in `build/windows-debug` that starts with `-d`, so profiler recordings time each GDScript function; it runs slower, so do not compare its FPS with a release build.
 
 Maps from external map packs stay out of every game's import and export (`--play`, `--export`, `--import`): every folder a game's `.gitignore` links from a `*-maps` repo with `# bootstrap-link:`, plus `maps/imported`, `maps/imported_dm`, `maps/dev`, `worlds` and `worlds_dm`, is renamed out of the way and restored afterwards, even on failure. `--play` restores them before the game starts, except in games that fetch their maps themselves. A new map pack needs only its `bootstrap-link` line. Pass `--import-maps` (`-ImportMaps`) or set `GS_IMPORT_MAPS=1` to import them too.
 

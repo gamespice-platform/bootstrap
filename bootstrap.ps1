@@ -14,6 +14,7 @@
         .\bootstrap.ps1 -Export fc   build a RELEASE executable of any game into <game>\build\windows (a game with no export_presets gets a default preset; downloads the matching export template into .godot-bin, checksum-verified)
         .\bootstrap.ps1 -StartMenu fc        the client's start menu for a game, built from your checkouts (untagged work included)
         .\bootstrap.ps1 -PlayExport fc [-PlayArgs '+bot_quota 16 --map dm_atrium']   start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); -PlayArgs go to the game and win; -Export with it rebuilds first
+        .\bootstrap.ps1 -PlayExport fc -DebugBuild                    the same as a DEBUG build in build\windows-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers)
         .\bootstrap.ps1 -Links -Copy    copy the addons instead of linking them
         .\bootstrap.ps1 -Ssh            clone over SSH (to push from this machine); HTTPS is the default
         .\bootstrap.ps1 -Only fc,wipeout     only these, plus the addon and map repos they need
@@ -134,6 +135,7 @@ param(
     [string]$MapVersion = '',
     [string]$PlayExport,
     [string]$PlayArgs = '',
+    [switch]$DebugBuild,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Names = @()
 )
@@ -1808,7 +1810,8 @@ function Get-GodotTag ($bin) {
 # like the editor download. Returns the path of the Windows release template, or $null.
 function Get-ExportTemplates ($tag) {
     $dest = Join-Path (Join-Path (Join-Path $repoDir '.godot-bin') $tag) 'templates'
-    $main = 'windows_release_x86_64.exe'
+    $kind = if ($DebugBuild) { 'debug' } else { 'release' }
+    $main = "windows_$($kind)_x86_64.exe"
     $mainPath = Join-Path $dest $main
     if (Test-Path $mainPath) { Ok 'templates' "$tag already in $dest"; return $mainPath }
     $asset = "Godot_v$tag`_export_templates.tpz"
@@ -1830,8 +1833,8 @@ function Get-ExportTemplates ($tag) {
         if ($got -ne $want.ToLower()) { Err 'templates' "checksum mismatch (got $got); nothing installed"; return $null }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [IO.Compression.ZipFile]::OpenRead($tpz)
-        # The release template last: its presence is what says the install is complete.
-        foreach ($n in @('windows_release_x86_64_console.exe', $main)) {
+        # The main template last: its presence is what says the install is complete.
+        foreach ($n in @("windows_$($kind)_x86_64_console.exe", $main)) {
             $entry = $zip.Entries | Where-Object { $_.FullName -eq "templates/$n" } | Select-Object -First 1
             if ($entry) { [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dest $n), $true) }
             elseif ($n -eq $main) { Err 'templates' "$asset has no templates/$n; nothing installed"; return $null }
@@ -1947,7 +1950,8 @@ function Set-ExportPreset ($dir, $preset, $template) {
         Hide-ExportPresets $dir
     }
     # Godot reads forward slashes on every platform; a backslash would need escaping.
-    $line = 'custom_template/release="' + ($template -replace '\\', '/') + '"'
+    $key = if ($DebugBuild) { 'custom_template/debug' } else { 'custom_template/release' }
+    $line = $key + '="' + ($template -replace '\\', '/') + '"'
     $out = New-Object System.Collections.Generic.List[string]
     $sec = ''; $done = $false
     foreach ($l in $lines) {
@@ -1956,7 +1960,7 @@ function Set-ExportPreset ($dir, $preset, $template) {
             if ($sec -eq "preset.$idx.options" -and -not $done) { $out.Add($line); $out.Add(''); $done = $true }
             $sec = $Matches[1]
         }
-        if ($sec -eq "preset.$idx.options" -and $l -like 'custom_template/release=*') { $out.Add($line); $done = $true }
+        if ($sec -eq "preset.$idx.options" -and $l -like "$key=*") { $out.Add($line); $done = $true }
         else { $out.Add($l) }
     }
     if (-not $done) {
@@ -1968,13 +1972,17 @@ function Set-ExportPreset ($dir, $preset, $template) {
     return $true
 }
 
-function Get-ExportPath ($proj) { Join-Path (Join-Path (Join-Path $projectsDir $proj) 'build\windows') "$proj.exe" }
+function Get-ExportPath ($proj) {
+    $out = if ($DebugBuild) { 'build\windows-debug' } else { 'build\windows' }
+    Join-Path (Join-Path (Join-Path $projectsDir $proj) $out) "$proj.exe"
+}
 
 # The file name of the library each .gdextension of <dir> loads on <os> x86_64 in a
 # release build, as objects with Ext and Lib; Lib is empty when the extension lists
 # none for this platform.
 function Get-ExportNatives ($dir, $os) {
-    $keys = @("$os.release.x86_64", "$os.x86_64", "$os.release", "$os")
+    $kind = if ($DebugBuild) { 'debug' } else { 'release' }
+    $keys = @("$os.$kind.x86_64", "$os.x86_64", "$os.$kind", "$os")
     foreach ($ext in @(Get-ChildItem (Join-Path $dir 'addons') -Filter '*.gdextension' -Recurse -Depth 2 -ErrorAction SilentlyContinue | Sort-Object FullName)) {
         $lib = ''
         foreach ($line in Get-Content $ext.FullName) {
@@ -1996,7 +2004,8 @@ function Get-ExportNatives ($dir, $os) {
 # entry_symbol, with Cfg (full path) and Lib (relative to the cfg; empty when it names
 # none for $os x86_64). Each addon folder is listed by path, so a linked addon counts.
 function Get-RuntimeNatives ($dir, $os) {
-    $keys = @("$os.release.x86_64", "$os.x86_64", "$os.release", "$os")
+    $kind = if ($DebugBuild) { 'debug' } else { 'release' }
+    $keys = @("$os.$kind.x86_64", "$os.x86_64", "$os.$kind", "$os")
     foreach ($addon in @(Get-ChildItem (Join-Path $dir 'addons') -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
         foreach ($cfg in @(Get-ChildItem (Join-Path $addon.FullName 'native') -File -Filter '*.cfg' -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $text = @(Get-Content $cfg.FullName)
@@ -2273,14 +2282,15 @@ function Export-GameRun ($want, $proj, $dir) {
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $log = Join-Path $outDir 'export.log'
     Write-BuildStamp $dir $outDir
+    $kind = if ($DebugBuild) { 'debug' } else { 'release' }
     Write-Host "importing $proj" -ForegroundColor Cyan
     & $bin --headless --path $dir --import 2>&1 | Out-Null
     # The last build's files go first: a stale library beside a new executable would pass the check below.
     Remove-StaleBuildFiles $proj $outDir
     Remove-Item -Force $exe, ([IO.Path]::ChangeExtension($exe, '.pck')) -ErrorAction SilentlyContinue
     Get-ChildItem $outDir -File -Filter '*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    Write-Host "exporting $proj ($script:exportPreset, release) to $outDir; a first export takes several minutes" -ForegroundColor Cyan
-    & $bin --headless --path $dir --export-release $script:exportPreset $exe 2>&1 | Out-File -FilePath $log -Encoding utf8
+    Write-Host "exporting $proj ($script:exportPreset, $kind) to $outDir; a first export takes several minutes" -ForegroundColor Cyan
+    & $bin --headless --path $dir "--export-$kind" $script:exportPreset $exe 2>&1 | Out-File -FilePath $log -Encoding utf8
     # The file is the evidence: an export can print an error and still exit 0.
     if (-not (Test-Path $exe) -or (Get-Item $exe).Length -eq 0) {
         Err 'export' "no $exe was written; the end of $log follows"
@@ -2327,9 +2337,11 @@ function Play-Export ($want) {
     if (-not (Test-Path $exe)) {
         if (-not (Export-Game $want)) { exit 1 }
     } else {
-        Write-Host "using the build of $((Get-Item $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm')); .\bootstrap.ps1 -Export $want rebuilds it" -ForegroundColor DarkGray
+        Write-Host "using the build of $((Get-Item $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm')); .\bootstrap.ps1 -Export $want rebuilds it$(if ($DebugBuild) { ' (add -DebugBuild for this one)' })" -ForegroundColor DarkGray
     }
     $a = @(Get-ExportPlayArgs $PlayArgs $proj)
+    # -d is what turns on per-function script times; it must come before the game's own "--" arguments.
+    if ($DebugBuild) { $a = @('-d', '--ignore-error-breaks') + $a }
     Write-Host "$exe $($a -join ' ')" -ForegroundColor Cyan
     Write-Host "F10 records 10 s, profiler_record in the console 60 s; reports: $(Join-Path (Get-UserDataDir $proj) profiles)" -ForegroundColor DarkGray
     & $exe @a

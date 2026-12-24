@@ -21,7 +21,7 @@ eval "$block"
 for f in resolve_game godot_tag get_export_templates set_export_preset export_natives export_runtime_natives bundle_runtime_natives export_game play_export; do
     check "function $f exists" "declare -F $f >/dev/null"
 done
-for flag in '--export|--play-export) ARGS' '--list|--play|--export|--play-export|' '    --export)' '    --play-export)'; do
+for flag in '--export|--play-export) ARGS' '--list|--play|--start-menu|--export|--play-export|' '    --export)' '    --play-export)'; do
     check "bootstrap.sh handles $flag" 'grep -qF -- "$flag" "$H/bootstrap.sh"'
 done
 check 'the help shows both modes' '[ "$(sed -n 3,48p "$H/bootstrap.sh" | grep -c -- "--export fc\|--play-export fc")" = 2 ]'

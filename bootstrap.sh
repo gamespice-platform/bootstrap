@@ -14,6 +14,7 @@
 #   ./bootstrap.sh --export fc  build a RELEASE executable of any game into <game>/build/linux (a game with no export_presets gets a default preset; downloads the matching export template once, checksum-verified)
 #   ./bootstrap.sh --start-menu fc [args]  the client's start menu for a game, built from your checkouts (untagged work included)
 #   ./bootstrap.sh --play-export fc [args]  start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); args after the name go to the game and win (+bot_quota 16 --map dm_atrium)
+#   ./bootstrap.sh --debug-build --play-export <game>  the same as a DEBUG build in <game>/build/linux-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers)
 #   ./bootstrap.sh --links --copy  copy the addons instead of linking them
 #   GS_NATIVES=none ./bootstrap.sh skip the native libraries a game pins (# bootstrap-natives:); GDScript runs
 #   GS_NATIVES=pinned ./bootstrap.sh  take every library from the pinned release; by default a gs-sim checkout on main gets main's CI build
@@ -1680,7 +1681,7 @@ godot_tag() {
 get_export_templates() {
     local tag="$1" dest main asset base tpz unpack want got
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64|Linux-amd64) main=linux_release.x86_64 ;;
+        Linux-x86_64|Linux-amd64) main=linux_release.x86_64; [ -z "${DEBUG_BUILD:-}" ] || main=linux_debug.x86_64 ;;
         *) echo "${RED}--export builds on Linux x86_64 here; on Windows use bootstrap.ps1 -Export${OFF}" >&2; return 1 ;;
     esac
     dest="$SELF_DIR/.godot-bin/$tag/templates"
@@ -1847,13 +1848,15 @@ set_export_preset() {
         hide_export_presets "$dir"
     fi
     tmp="$cfg.tmp.$$"
-    awk -v opts="preset.$idx.options" -v line="custom_template/release=\"$template\"" '
+    local key=custom_template/release
+    [ -z "${DEBUG_BUILD:-}" ] || key=custom_template/debug
+    awk -v opts="preset.$idx.options" -v key="$key=" -v line="$key=\"$template\"" '
         /^\[.+\][[:space:]]*$/ {
             # Left the options section without finding the key: it goes at the end of it.
             if (sec==opts && !done) { print line; print ""; done=1 }
             sec=$0; sub(/^\[/,"",sec); sub(/\][[:space:]]*$/,"",sec)
         }
-        sec==opts && index($0,"custom_template/release=")==1 { print line; done=1; next }
+        sec==opts && index($0,key)==1 { print line; done=1; next }
         { print }
         END { if (!done) { if (sec!=opts) { print ""; print "[" opts "]"; print "" } print line } }' "$src" > "$tmp" \
         && mv -f "$tmp" "$cfg"
@@ -1862,7 +1865,8 @@ set_export_preset() {
     return $rc
 }
 
-export_path() { echo "$PROJECTS_DIR/$1/build/linux/$1.x86_64"; }
+build_kind() { if [ -n "${DEBUG_BUILD:-}" ]; then echo debug; else echo release; fi; }
+export_path() { local out=linux; [ -z "${DEBUG_BUILD:-}" ] || out=linux-debug; echo "$PROJECTS_DIR/$1/build/$out/$1.x86_64"; }
 
 # The file name of the library each .gdextension of <dir> loads on <os> x86_64 in a
 # release build, one per line as "<extension>\t<library>"; the library is empty when
@@ -1872,10 +1876,10 @@ export_natives() {
     [ -d "$dir/addons" ] || return 0
     while read -r ext; do
         [ -n "$ext" ] || continue
-        awk -F= -v os="$os" -v ext="$(basename "$ext")" '
+        awk -F= -v os="$os" -v kind="$(build_kind)" -v ext="$(basename "$ext")" '
             /^[[:space:]]*[#;]/ { next }
             { k=$1; gsub(/[[:space:]]/,"",k) }
-            (k==os ".release.x86_64" || k==os ".x86_64" || k==os ".release" || k==os) && !lib {
+            (k==os "." kind ".x86_64" || k==os ".x86_64" || k==os "." kind || k==os) && !lib {
                 lib=$0; sub(/^[^"]*"/,"",lib); sub(/".*$/,"",lib); sub(/^.*\//,"",lib) }
             END { print ext "\t" lib }' "$ext"
     done <<< "$(find -L "$dir/addons" -maxdepth 3 -name '*.gdextension' 2>/dev/null | sort)"
@@ -1893,10 +1897,10 @@ export_runtime_natives() {
     local dir="$1" os="$2" cfg
     for cfg in "$dir"/addons/*/native/*.cfg; do
         [ -f "$cfg" ] && grep -q '^[[:space:]]*entry_symbol' "$cfg" || continue
-        awk -F= -v os="$os" -v cfg="$cfg" '
+        awk -F= -v os="$os" -v kind="$(build_kind)" -v cfg="$cfg" '
             /^[[:space:]]*[#;]/ { next }
             { k=$1; gsub(/[[:space:]]/,"",k) }
-            (k==os ".release.x86_64" || k==os ".x86_64" || k==os ".release" || k==os) && !lib {
+            (k==os "." kind ".x86_64" || k==os ".x86_64" || k==os "." kind || k==os) && !lib {
                 lib=$0; sub(/^[^"]*"/,"",lib); sub(/".*$/,"",lib) }
             END { print cfg "\t" lib }' "$cfg"
     done
@@ -2046,8 +2050,8 @@ export_game_run() {
     # The last build's files go first: a stale library beside a new executable would pass the check below.
     drop_stale_build_files "$proj" "$out"
     rm -f -- "${exe:?}" "${out:?}/${proj:?}.pck" "${out:?}"/*.so
-    echo "${CYN}exporting $proj ($EXPORT_PRESET, release) to $out; a first export takes several minutes${OFF}"
-    ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" --export-release "$EXPORT_PRESET" "$exe" > "$log" 2>&1 || true
+    echo "${CYN}exporting $proj ($EXPORT_PRESET, $(build_kind)) to $out; a first export takes several minutes${OFF}"
+    ${cap[@]+"${cap[@]}"} "$bin" --headless --path "$dir" "--export-$(build_kind)" "$EXPORT_PRESET" "$exe" > "$log" 2>&1 || true
     # The file is the evidence: an export can print an error and still exit 0.
     if [ ! -s "$exe" ]; then
         echo "${RED}no $exe was written; the end of $log follows${OFF}" >&2
@@ -2088,15 +2092,18 @@ play_export() {
     if [ ! -x "$exe" ]; then export_game "$want" || exit 1
     else echo "${DIM}using the build of $(date -r "$exe" '+%Y-%m-%d %H:%M'); ./bootstrap.sh --export $want rebuilds it${OFF}"; fi
     local args=(); mapfile -t args < <(export_play_args "$proj")
-    echo "${CYN}$exe -- ${args[*]} ${*:2}${OFF}"
+    # -d is what turns on per-function script times; it must come before the game's own "--" arguments.
+    local engine=(); [ -z "${DEBUG_BUILD:-}" ] || engine=(-d --ignore-error-breaks)
+    echo "${CYN}$exe ${engine[*]-} -- ${args[*]} ${*:2}${OFF}"
     echo "${DIM}F10 records 10 s, profiler_record in the console 60 s; reports: $(user_data_dir "$proj")/profiles${OFF}"
-    exec "$exe" -- "${args[@]}" "${@:2}"
+    exec "$exe" ${engine[@]+"${engine[@]}"} -- "${args[@]}" "${@:2}"
 }
 
 # --- Modes -----------------------------------------------------------------
 
 # --copy, --ssh, --https, --only and --no-deps may accompany any mode; strip them before
 # the mode is read.
+DEBUG_BUILD=""
 ARGS=()
 GET_GODOT=0; DO_IMPORT=0
 only_raw="${GS_ONLY:-}"
@@ -2133,6 +2140,7 @@ while [ $# -gt 0 ]; do
         --min)     MIN=1 ;;
         --zees-games-min) MIN=1; positional="$positional,zees-games" ;;
         --plan|--dry-run) PLAN=1 ;;
+        --debug-build) DEBUG_BUILD=1 ;;
         --only|--games|--addons)
                    [ $# -ge 2 ] || { echo "${RED}$1 needs a name${OFF}" >&2; exit 2; }
                    case "$1" in --only) only_raw="$only_raw,$2" ;; --games) games_raw="$games_raw,$2" ;; *) addons_raw="$addons_raw,$2" ;; esac
