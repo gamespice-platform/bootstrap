@@ -2283,6 +2283,23 @@ log_watch() {
 	lw=$!
 }
 log_unwatch() { { kill "$lw"; wait "$lw"; } 2>/dev/null; }
+# stall_watch: ends a suite that hangs: GPU_STALL_S (600, 0 = never) seconds with under 1% of a core and no output or log
+# write. 2026-12-24: two hung aw_selftest_aim_view (0.5% CPU) kept staging02 at load 2 up to their 2400 s limit while two
+# exclusive jobs and 31 suites waited for them. A healthy suite that waits on its own clock uses 2-3%. Pid in $sw.
+stall_watch() {
+	( for h in "${f:-}" "${itl:-}"; do [ -z "$h" ] || exec {h}>&-; done
+	  lim=${GPU_STALL_S:-600} cg= us=0 us0=0 since=$(date +%s); [ "$lim" != 0 ] || exit 0
+	  while sleep "${GPU_STALL_POLL_S:-20}"; do
+		now=$(date +%s)
+		[ -n "$cg" ] || cg=$(systemctl --user show "$unit.scope" -p ControlGroup --value 2>/dev/null)
+		us=$(awk '/^usage_usec/ {print $2}' "/sys/fs/cgroup$cg/cpu.stat" 2>/dev/null)
+		[ -n "$cg" ] && [ -n "$us" ] || { since=$now; continue; }
+		last=$(stat -c %Y "$oseen" .godot/test-logs .godot/test-logs/* 2>/dev/null | sort -n | tail -n 1)
+		if [ "${last:-0}" -gt "$since" ] || [ $((us - us0)) -gt $(( (now - since + 1) * 10000 )) ]; then since=$now us0=$us; continue; fi
+		[ $((now - since)) -lt "$lim" ] || { job_flood "this job hung: under 1% CPU and no output for $((now - since)) s (GPU_STALL_S, 0 = never); ended"; exit 0; }
+	  done ) </dev/null >/dev/null 2>&1 5>&- 6>&- 7>&- 9>&- &
+	sw=$!
+}
 # The class cache stays here between runs; a stale one reads as "Identifier not declared".
 if [ "$kind" != tool ]; then
 ilog=$HOME/gpu/suite/$wsid.import.log
@@ -2350,9 +2367,11 @@ import_tkey() {
 tkey=$(import_tkey)
 iwait=${GPU_IMPORT_LOCK_WAIT:-3600}; iend=$(( $(date +%s) + iwait ))
 iwait_left() { [ "$iwait" = 0 ] || [ "$(date +%s)" -lt "$iend" ]; }
-# import_sib: the first complete workspace of this project or game other than ours (for linking outputs).
+# import_sib: the best complete workspace of this project or game other than ours (for linking outputs): the first that
+# carries an import's stamp, else the one with the most outputs. 2026-12-24: any with an .godot/imported directory did, so
+# a workspace that itself only waited for its import (an empty one) was linked from, and FC reimported all 22,668 assets.
 import_sib() {
-	local sd sws pg list=("$HOME/gpu/ws/$project/$project" "$HOME/gpu/ws/$project"~*/"$project")
+	local sd sws pg c best= most=0 list=("$HOME/gpu/ws/$project/$project" "$HOME/gpu/ws/$project"~*/"$project")
 	if [ -n "$iname" ]; then
 		for pg in $(ls -td "$HOME"/gpu/ws/*/*/.godot/imported 2>/dev/null); do
 			sd=${pg%/.godot/imported}
@@ -2363,9 +2382,93 @@ import_sib() {
 	for sd in "${list[@]}"; do
 		sws=${sd%/*}
 		[ "$sws" != "$ws" ] && [ -d "$sd/.godot/imported" ] && [ -f "$sd/.godot/global_script_class_cache.cfg" ] && [ ! -e "$sd/.godot/.gpu-import-incomplete" ] || continue
-		echo "$sd"; return 0
+		[ ! -s "$sd/.godot/.gpu-imported" ] || { echo "$sd"; return 0; }
+		c=$(ls -U "$sd/.godot/imported" 2>/dev/null | wc -l)
+		[ "$c" -le "$most" ] || { best=$sd most=$c; }
 	done
-	return 1
+	[ -n "$best" ] && echo "$best"
+}
+# import_fit <cache> [<project dir it is from>]: writes Godot's scan cache (.godot/editor/filesystem_cache10) for this tree
+# from <cache>, ours or a sibling's, and prints how many imported assets Godot must still test. Godot trusts an entry only
+# when the asset's and its .import file's mtimes are the cached ones; every upload and worktree has other .import mtimes,
+# so each import read and hashed all of FC's 22,668 assets and their outputs again (16-55 min on ph's disk, 2026-12-24)
+# although 98% were unchanged. Here an entry whose .import file has the cached md5, whose asset has the cached mtime (and,
+# from a sibling, its size) and whose outputs all exist gets our .import mtime; any other gets 0 and is tested. A
+# sibling's script entries are left out, so the classes are always read from this tree.
+import_fit() {
+	command -v python3 >/dev/null || { echo 0; return 0; }
+	python3 -I - "$1" "${2:-}" <<'PY'
+import hashlib, os, re, sys
+src, sib = sys.argv[1:]
+out = ".godot/editor/filesystem_cache10"
+dest = re.compile(rb'^dest_files=\[(.*)\]\s*$', re.M)
+total = 0
+for d, dirs, files in os.walk(".", followlinks=True):
+	if ".gdignore" in files:
+		dirs[:] = []
+		continue
+	dirs[:] = [x for x in dirs if not x.startswith(".")]
+	total += sum(f.endswith(".import") for f in files)
+try:
+	have = set(os.listdir(".godot/imported"))
+	lines = open(src, encoding="utf-8", errors="surrogateescape").read().split("\n")
+except OSError:
+	print(total); sys.exit()
+def there(p):
+	return p[16:] in have if p.startswith(".godot/imported/") and "/" not in p[16:] else os.path.exists(p)
+def trusted(rel, f):
+	info = f[7].split("<>")
+	if len(info) < 7 or f[5] != "1":
+		return 0
+	try:
+		st = os.stat(rel)
+		if int(st.st_mtime) != int(f[3]) or sib and os.stat(os.path.join(sib, rel)).st_size != st.st_size:
+			return 0
+		with open(rel + ".import", "rb") as h:
+			t = h.read()
+			mt = int(os.fstat(h.fileno()).st_mtime)
+	except (OSError, ValueError):
+		return 0
+	if hashlib.md5(t).hexdigest() != info[5]:
+		return 0
+	m = dest.search(t)
+	if m and not all(there(p.decode("utf-8", "replace")) for p in re.findall(rb'"res://([^"]+)"', m.group(1))):
+		return 0
+	return mt
+d, ok, new = "", 0, []
+for l in lines:
+	if l.startswith("::"):
+		d = l[2:].split("::")[0]
+	else:
+		f = l.split("::")
+		if len(f) >= 8 and d.startswith("res://"):
+			if sib and f[1] == "GDScript":
+				continue
+			if f[4] != "0":
+				mt = trusted(os.path.join(d[6:], f[0]), f)
+				ok += mt > 0
+				f[4] = str(mt)
+				l = "::".join(f)
+	new.append(l)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+tmp = out + ".fit"
+with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="") as h:
+	h.write("\n".join(new))
+os.replace(tmp, out)
+print(max(0, total - ok))
+PY
+}
+# import_link: hard-links the outputs we lack from $isd and fits the scan cache; $todo = assets left to test.
+import_link() {
+	local before own=.godot/editor/filesystem_cache10
+	if [ -n "$isd" ]; then
+		before=$(ls -U .godot/imported | wc -l)
+		cp -aln "$isd/.godot/imported/." .godot/imported/ 2>/dev/null
+		n=$(import_heal .godot/imported)
+		echo "gpu.sh: linked $(( $(ls -U .godot/imported | wc -l) - before )) import outputs into $wsid from ${isd#$HOME/gpu/ws/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
+	fi
+	todo=$(import_fit "$own")
+	if [ -n "$isd" ] && [ -s "$isd/$own" ] && { [ ! -s "$own" ] || [ "${todo:-0}" -gt "$iheavy" ]; }; then todo=$(import_fit "$isd/$own" "$isd"); fi
 }
 # import_clone: replaces this workspace's .godot by a copy of a complete one stamped with our tree, before or after its
 # import (outputs hard-linked, the rest copied). From a "before" match the source's *.import files come too (they are what
@@ -2441,8 +2544,12 @@ fi
 # waited for up to GPU_IMPORT_LOCK_WAIT s like the locks above. The slot fd is held until the import ends.
 # 2026-12-23: in adaptive mode 1 there is no such count: each import passes the gate (share_take), where the box's CPU and
 # memory decide. The 8 slots held ph at 45% CPU with 43 jobs waiting.
+# 2026-12-24: but an import that must test more than GPU_IMPORT_HEAVY_N (2000) assets reads gigabytes; eight side by side on
+# ph's one spinning disk took 16-55 min each. In mode 1 those alone share GPU_IMPORT_HEAVY_SLOTS (3) slots.
+iheavy=${GPU_IMPORT_HEAVY_N:-2000} todo=0
+import_link
 icpu=$(( $(nproc 2>/dev/null || echo 4) / 5 )); [ "$icpu" -gt 4 ] || icpu=4
-[ "${GPU_ADAPT_MODE:-0}" != 1 ] || icpu=0
+[ "${GPU_ADAPT_MODE:-0}" != 1 ] || { icpu=0; [ "${todo:-0}" -le "$iheavy" ] || icpu=${GPU_IMPORT_HEAVY_SLOTS:-3}; }
 islots=${GPU_IMPORT_SLOTS:-$icpu}; isl=
 if [ "$islots" != 0 ]; then
 	while [ -z "$isl" ]; do
@@ -2455,14 +2562,9 @@ if [ "$islots" != 0 ]; then
 		sleep 5
 	done
 fi
-echo "gpu.sh: importing $wsid on $(hostname) after $(( $(date +%s) - it0 ))s waiting ($([ -n "$isd" ] && echo "warm, linking ${isd#$HOME/gpu/ws/}" || echo cold))" >&2
-if [ -n "$isd" ]; then
-	sg=$isd/.godot
-	before=$(find .godot/imported -maxdepth 1 -type f | wc -l)
-	cp -aln "$sg/imported/." .godot/imported/ 2>/dev/null
-	n=$(import_heal .godot/imported)
-	echo "gpu.sh: linked $(( $(find .godot/imported -maxdepth 1 -type f | wc -l) - before )) import outputs into $wsid from ${isd#$HOME/gpu/ws/} on $(hostname)$([ "${n:-0}" = 0 ] || echo ", dropped $n cut short")" >&2
-fi
+# A sibling may have finished while this one waited for its slot.
+if [ -n "$isl" ] && [ "${todo:-0}" -gt "$iheavy" ] && [ $(( $(date +%s) - it0 )) -gt 20 ]; then isd=$(import_sib); import_link; fi
+echo "gpu.sh: importing $wsid on $(hostname) after $(( $(date +%s) - it0 ))s waiting ($([ -n "$isd" ] && echo "warm, linking ${isd#$HOME/gpu/ws/}" || echo cold), $todo assets to test)" >&2
 # One godot import under the box's lock; between two of them a waiting GPU job gets its start.
 import_once() {
 	share_take "${GPU_IMPORT_EST_S:-300}" "$who" import "$(( min_gb > 2 ? min_gb : 2 ))" "$itimeout" || exit 75
@@ -2489,6 +2591,7 @@ while :; do
 	# The stamp goes on before the marker comes off, so a clone never sees a complete .godot without it.
 	if [ "$irc" = 0 ] && [ "${n:-0}" = 0 ] && [ "${miss:-0}" = 0 ]; then printf '%s\n%s\n' "$(import_tkey)" "$tkey" > "$istamp"; rm -f "$imark"; break; fi
 	: > "$imark"
+	import_fit .godot/editor/filesystem_cache10 >/dev/null  # an entry whose output is missing is tested again
 	echo "gpu.sh: import of $project on $(hostname) incomplete after try $itry (rc=$irc$([ "$irc" = 124 ] && echo ", timed out after ${itimeout}s"), $miss outputs missing, $n cut short, load $(cut -d' ' -f1 /proc/loadavg))" >&2
 	if [ "$itries" != 0 ] && [ "$itry" -ge "$itries" ]; then
 		echo "gpu.sh: BUSY the import of $project on $(hostname) is still incomplete after $itry tries; kept for the next job here to resume, job given back" >&2
@@ -2524,6 +2627,7 @@ if [ "$kind" = godot ]; then set -- "$GODOT" "$@"; elif [ "$kind" = tool ]; then
 share_take "${GPU_EST_S:-300}" "$who" run "$min_gb" "$limit" || exit 75
 t0=$(date +%s) out=0 outmax=$(( ${GPU_LOG_MAX_MB:-200} * 1048576 ))
 unit=gpu-job-$$-$RANDOM; log_watch .godot/test-logs
+oseen=$HOME/gpu/suite/$wsid.seen osec=; : > "$oseen"; sw=; [ "$kind" = tool ] || stall_watch
 in_slice nice -n 5 timeout -k 30 "$limit" bash -c '
 	cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
 	trap "kill -TERM \$c 2>/dev/null" TERM INT HUP
@@ -2539,6 +2643,7 @@ in_slice nice -n 5 timeout -k 30 "$limit" bash -c '
 			printf '%s\t%s\t%s\t%s\n' "$(date +%FT%T)" "$wsid" "${line#__GPU_STATS }" "$*" >> "$HOME/gpu/suite/stats.tsv"
 		fi
 		printf '%s\n' "$line"
+		[ "$SECONDS" = "$osec" ] || { osec=$SECONDS; : > "$oseen"; }
 		out=$((out + ${#line} + 1))
 		if [ "$outmax" != 0 ] && [ "$out" -gt "$outmax" ]; then
 			job_flood "this job printed more than ${GPU_LOG_MAX_MB:-200} MB (GPU_LOG_MAX_MB, 0 = no limit); ended. It repeated: ${line:0:200}"; break
@@ -2546,6 +2651,7 @@ in_slice nice -n 5 timeout -k 30 "$limit" bash -c '
 	done
 rc=${PIPESTATUS[0]}
 log_unwatch
+[ -z "$sw" ] || { kill "$sw"; wait "$sw"; } 2>/dev/null
 # rc 67: ended for its output, 124: for its time (timeout -k gives 137 when the job ignored TERM). Neither is worth a retry elsewhere.
 if [ -s "$flood" ]; then rc=67; cat "$flood"; rm -f "$flood"
 elif { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then rc=124; echo "gpu.sh: ended after its time limit of $limit s on $(hostname)"; fi
@@ -2640,6 +2746,8 @@ for p in $cands; do
 	[ -f "ws/$p/${p%%~*}/.godot/global_script_class_cache.cfg" ] || continue
 	# A workspace whose import was cut short (REMOTE_SUITE's marker) would hand its gaps on to this one.
 	[ ! -e "ws/$p/${p%%~*}/.godot/.gpu-import-incomplete" ] || continue
+	# 2026-12-24: nor one whose own import has not run yet (no outputs).
+	[ -n "$(ls -U "ws/$p/${p%%~*}/.godot/imported" 2>/dev/null | head -n 1)" ] || continue
 	exec 6>>"suite/$p.lock"
 	if flock -n 6; then src=$p; break; fi
 	exec 6>&-
@@ -2882,7 +2990,7 @@ offer_on() {
 		[[ ${GPU_OFFER_VERBOSE:-0} != 1 ]] || echo "gpu.sh: $BOX said it was busy a moment ago; back to the local queue" >&2
 		exit 75
 	fi
-	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_EST_S=$(learned_est_s "$*") GPU_IMPORT_EST_S=${GPU_IMPORT_EST_S:-300} $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
+	coproc LANE { exec "${SSH[@]}" "bash -c $(printf '%q' "GPU_IMPORT_TIMEOUT=$GPU_IMPORT_TIMEOUT GPU_IMPORT_TRIES=$GPU_IMPORT_TRIES GPU_IMPORT_LOCK_WAIT=$GPU_IMPORT_LOCK_WAIT GPU_STALL_S=${GPU_STALL_S:-600} GPU_IMPORT_HEAVY_SLOTS=${GPU_IMPORT_HEAVY_SLOTS:-3} GPU_EST_S=$(learned_est_s "$*") GPU_IMPORT_EST_S=${GPU_IMPORT_EST_S:-300} $ADAPT_ENV"$'\n'"$GUARD_FN"$'\n'"$REMOTE_SUITE") _ $(printf '%q ' \
 		"$project" "$SUITE_SLOTS" "$need_gb" "$SUITE_MAX_GB" "$who" "$DESKTOP_GUARD" "${UW_LIMIT:-$(learned_limit_s "$*")}" "${UW_KIND:-game}" \
 		"$SUITE_RESERVE_GB" "$SUITE_VARIANTS" "$(realtime_job && echo 1 || echo 0)" "$RT_MAX" "$RT_BUSY" "${@:2}")"; }
 	lane_out=${LANE[0]} lane_in=${LANE[1]} lane_pid=$LANE_PID

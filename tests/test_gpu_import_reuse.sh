@@ -115,4 +115,49 @@ out=$(step p p GPU_IMPORT_REUSE=0)
 
 # SEED_WS never hands the stamp on.
 grep -q 'rm -rf "$tmp/test-logs".*"$tmp/.gpu-imported"' "$src" && ok "SEED_WS drops the stamp" || bad "SEED_WS keeps the stamp"
+
+# The scan cache is fitted to this tree (import_fit) and the sibling linked from is one that has outputs (2026-12-24).
+rm -rf "$h/gpu/ws"; rm -f "$h/godot.calls"
+imp() { printf 'source="res://assets/%s"\ndest_files=["res://.godot/imported/%s.ctex"]\n' "$1" "$1"; }
+# cache <dir>: Godot's scan cache of its assets a..d, as an import there leaves it.
+cache() {
+	local n
+	mkdir -p "$1/.godot/editor"
+	{ echo "0123"; echo "::res://::1"; echo "::res://assets/::1"
+	for n in a b c d; do
+		echo "$n.png::Texture2D::1::$(stat -c %Y "$1/assets/$n.png")::$(stat -c %Y "$1/assets/$n.png.import")::1::::<><><>0<>0<>$(md5sum < "$1/assets/$n.png.import" | cut -d' ' -f1)<>res://.godot/imported/$n.png.ctex::"
+	done; echo "s.gd::GDScript::2::5::0::1::::GSX<><><>0<>0<><>::"; } > "$1/.godot/editor/filesystem_cache10"
+}
+four() { local n; mkws "$1" "$2" x; for n in a b c d; do printf 'v%s' $n > "$h/gpu/ws/$1/$2/assets/$n.png"; imp $n.png > "$h/gpu/ws/$1/$2/assets/$n.png.import"; touch -d '2026-12-01 00:00' "$h/gpu/ws/$1/$2/assets/$n.png"; touch -d "$3" "$h/gpu/ws/$1/$2/assets/$n.png.import"; done; }
+four full full '2026-12-02 00:00'
+mkdir -p "$h/gpu/ws/full/full/.godot/imported"; for n in a b c d; do echo "out v$n" > "$h/gpu/ws/full/full/.godot/imported/$n.png.ctex"; done
+echo '"class": &"GSX"' > "$h/gpu/ws/full/full/.godot/global_script_class_cache.cfg"; echo old-tree > "$h/gpu/ws/full/full/.godot/.gpu-imported"
+cache "$h/gpu/ws/full/full"
+# A newer one that only waited for its import, and one with a single output: neither is linked from.
+mkws aaa aaa y; mkdir -p "$h/gpu/ws/aaa/aaa/.godot/imported"; cp "$h/gpu/ws/full/full/.godot/global_script_class_cache.cfg" "$h/gpu/ws/aaa/aaa/.godot/"
+mkws bbb bbb y; mkdir -p "$h/gpu/ws/bbb/bbb/.godot/imported"; echo 1 > "$h/gpu/ws/bbb/bbb/.godot/imported/z.ctex"; cp "$h/gpu/ws/full/full/.godot/global_script_class_cache.cfg" "$h/gpu/ws/bbb/bbb/.godot/"
+four new new '2026-12-20 00:00'
+w=$h/gpu/ws/new/new; printf 'vB' > "$w/assets/b.png"; printf 'uid="other"\n' >> "$w/assets/c.png.import"; touch -d '2026-12-03 00:00' "$w/assets/b.png"
+before=$(stat -c %Y "$w/assets/a.png.import")
+out=$(step new new GPU_ADAPT_MODE=1 GPU_IMPORT_SLOTS=)
+[[ $out == *"warm, linking full/full"* && $out == *"linked 4 import outputs"* ]] && ok "links from the stamped workspace, not from an empty or partial one" || bad "sibling: $out"
+[[ $out == *"2 assets to test"* ]] && ok "unchanged assets are trusted; a changed asset and a changed .import are tested" || bad "todo: $out"
+c=$w/.godot/editor/filesystem_cache10
+[[ $(awk -F:: '$1=="a.png"{print $5}' "$c") == "$before" && $(awk -F:: '$1=="b.png"{print $5}' "$c") == 0 && $(awk -F:: '$1=="c.png"{print $5}' "$c") == 0 ]] &&
+	ok "the cache carries this tree's .import mtimes, 0 for what must be tested" || bad "fit: $(cat "$c")"
+! grep -q GDScript "$c" && ok "a sibling's scripts are left out of the cache" || bad "scripts kept"
+grep -q GDScript "$h/gpu/ws/full/full/.godot/editor/filesystem_cache10" && ok "the sibling's own cache is untouched" || bad "sibling cache changed"
+rm "$w/.godot/imported/d.png.ctex"
+n=$(cd "$w" && eval "$(sed -n '/^import_fit() {/,/^}/p' "$src")" && cache "$w" && import_fit .godot/editor/filesystem_cache10)
+[[ $n == 1 && $(awk -F:: '$1=="d.png"{print $5}' "$c") == 0 ]] && ok "an asset whose output is missing is tested" || bad "missing output: $n"
+
+# Mode 1: only an import with much to test takes a heavy slot.
+rm -rf "$h/gpu/ws/new"
+( exec 9>>"$h/gpu/suite/importslot.1.lock"; flock 9; exec sleep 30 ) & pids+=($!); sleep 0.3
+four light light '2026-12-21 00:00'
+out=$(step light light GPU_ADAPT_MODE=1 GPU_IMPORT_SLOTS= GPU_IMPORT_HEAVY_SLOTS=1 GPU_IMPORT_HEAVY_N=2 GPU_IMPORT_LOCK_WAIT=2)
+[[ $out == *", 0 assets to test"* && $out == *rc=0* ]] && ok "a light import needs no slot" || bad "light: $out"
+four heavy heavy '2026-12-21 00:00'; touch "$h/gpu/ws/heavy/heavy/assets/"*.png
+out=$(step heavy heavy GPU_ADAPT_MODE=1 GPU_IMPORT_SLOTS= GPU_IMPORT_HEAVY_SLOTS=1 GPU_IMPORT_HEAVY_N=2 GPU_IMPORT_LOCK_WAIT=2)
+[[ $out == *"BUSY no import slot"* && $out == *rc=75* ]] && ok "a heavy import waits for a heavy slot" || bad "heavy: $out"
 exit $fail
