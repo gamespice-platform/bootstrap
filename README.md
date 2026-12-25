@@ -240,6 +240,18 @@ These are for people working on the family itself.
 | `tools/check_lock_floors.py` | Fails when a game's newest tag or origin/main asks an addon API level (requires.floor.json, requires.uses.json) above gs-server-deploy's origin/main `addons.lock` (what the game Release's server-compat step judges). Run by `prod_smoke.py release` (session-start) and `run` (nightly Prod smoke). `tools/test_check_lock_floors.py`. |
 | `tools/prod_smoke.py`, `tools/prod_incidents.json` | The prod-path smoke: judges the published web build (shell, CDN, content packs in a browser) and fails on any past incident's console signature, a stuck map load, a pack that went backwards, or a fix on main that never shipped. `scan LOG...`, `pins`, `run` (wraps gs-server-deploy's `live_sweep.sh`; the browser runs on the GPU boxes, never the dev VM). Add one registry entry per prod incident; `tools/test_prod_smoke.py` keeps each matching. |
 
+## heavy: local slots by utilisation
+
+`heavy --status` ends with the reason why an extra build slot is open or shut. Test: `bash tests/test_heavy_utilisation.sh`.
+
+| Setting (`/etc/heavy.conf`) | Default | Does |
+|---|---|---|
+| `HEAVY_SLOTS_BUILD_MAX` | 0 | Most build jobs at once. 0 = as many as the measurements allow; the value of `HEAVY_SLOTS_BUILD` = a fixed count, no extra slots |
+| `HEAVY_EXTRA_EVERY` | 20 | Seconds between two extra starts, so the last one shows in the measurements |
+| `HEAVY_EXTRA_CPU_PSI`, `HEAVY_EXTRA_MEM_PSI` | 25, 5 | CPU and memory pressure (%, 10 s) at which no extra slot opens |
+| `HEAVY_LONG_MIN` | 45 | A job with a longer `HEAVY_JOB_MAX_MIN` (or 0) never takes the first build slot |
+| `HEAVY_BOX_PREFER_S` | 600 | How long a job that the remote boxes can run stands behind jobs that can only run here |
+
 ## The GPU queue
 
 `gpu.sh offer ...` processes are heavy's offload hook: each queued job shows as two or three of them, and most run a suite on ph's CPUs. They are not GPU tickets, so count jobs with `./gpu.sh queue` (or `tools/gpu_queue.sh`), not `ps | grep gpu.sh`.
