@@ -2,8 +2,8 @@
 # Dev latest in fetch_lock.sh, and in fetch_lock.ps1 where pwsh exists: a non-prod CDN's "-dev.N" latest.json replaces a pack's pin,
 # GS_CDN_PIN=1 keeps it, a non-dev latest keeps it, a store entry takes only a newer one, the lock is never written. No network.
 set -u
-SRC="$(cd "$(dirname "$0")/.." && pwd)"; T="$(mktemp -d)"; pid=""
-trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$T"' EXIT
+SRC="$(cd "$(dirname "$0")/.." && pwd)"; T="$(mktemp -d)"; pid=""; pid2=""
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; [ -n "$pid2" ] && kill "$pid2" 2>/dev/null; rm -rf "$T"' EXIT
 unset GS_CDN_URL GS_PACKS_FROM GS_CDN_PIN
 pass=0; fail=0
 ok() { if [ "$2" = 0 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1"; fi; }
@@ -54,6 +54,40 @@ if command -v pwsh >/dev/null; then
 else
     echo "test_fetch_dev_latest (ps1): no pwsh, skipped"
 fi
+# A latest.json that answers 429 (or 5xx) must fail the pack, never install the lock's old pin; 404 keeps the pin.
+cat >"$T/limited.py" <<'PY'
+import functools, http.server, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        code = 429 if self.path.endswith("/zz-art/latest.json") else 404 if self.path.endswith("/zz-rel/latest.json") else 0
+        if not code: return super().do_GET()
+        self.send_response(code); self.send_header("Retry-After", "1"); self.end_headers()
+http.server.ThreadingHTTPServer(("127.0.0.1", 18142), functools.partial(H, directory=sys.argv[1])).serve_forever()
+PY
+python3 -I "$T/limited.py" "$T/cdn" >"$T/limited.log" 2>&1 & pid2=$!
+for _ in $(seq 50); do curl -fsS http://127.0.0.1:18142/ >/dev/null 2>&1 && break; sleep 0.1; done
+limited() {   # <label> <command...>
+    local n="$1" rc; shift
+    rm -rf "$T/packs" "$T/repo/.zz-art" "$T/repo/.zz-old"
+    "$@" >"$T/out" 2>&1; rc=$?
+    [ "$rc" = 1 ]; ok "$n 429: exit 1 ($rc)" $?
+    grep -q 'FAILED.*o/zz-art' "$T/out"; ok "$n 429: reported" $?
+    [ ! -e "$T/repo/.zz-art/a.txt" ]; ok "$n 429: old pin not installed" $?
+    [ -d "$T/packs/o/zz-rel/1.0.0" ]; ok "$n 404: keeps the pin" $?
+}
+limited sh timeout 90 "$T/boot/tools/fetch_lock.sh" "$L" --cdn http://127.0.0.1:18142 --packs "$T/packs"
+if command -v pwsh >/dev/null; then limited ps1 timeout 120 pwsh -NoProfile -NonInteractive -File "$T/boot/tools/fetch_lock.ps1" "$L" -Cdn http://127.0.0.1:18142 -Packs "$T/packs"; fi
+
+# A changed file of the same size is refetched, also under the stamp an older fetcher wrote.
+rm -rf "$T/packs" "$T/repo/.zz-art"
+S="$T/boot/tools/fetch_lock.sh"; A="$T/repo/.zz-art"
+timeout 60 "$S" "$L" --cdn "$CDN" --only o/zz-art >"$T/out" 2>&1
+good="$(cat "$A/a.txt")"
+tr 'o' 'x' <"$A/a.txt" >"$T/stale"; cp "$T/stale" "$A/a.txt"
+sed -i 's/ sha256$//' "$A/.gs-pack"
+timeout 60 "$S" "$L" --cdn "$CDN" --only o/zz-art >"$T/out" 2>&1
+[ -n "$good" ] && [ "$(cat "$A/a.txt")" = "$good" ]; ok "equal size, changed bytes: refetched" $?
+
 [ "$fail" = 0 ] || cat "$T/out"
 echo "test_fetch_dev_latest: $pass passed, $fail failed"
 [ "$fail" = 0 ]

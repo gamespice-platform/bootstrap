@@ -50,12 +50,21 @@ $bases = @($bases | ForEach-Object { $_.TrimEnd('/') })
 # (the dev site signs with its own key; the client still verifies the signature when it mounts). GS_CDN_PIN=1 keeps the pins.
 $devLatest = ($From -match '^http') -and ($From -notmatch 'content\.gamespice\.net|dotgames\.org') -and ($env:GS_CDN_PIN -ne '1')
 function Get-DevLatest([string]$id) {
-    try {
-        $json = Wait-GSTask ((Get-GSHttp).GetStringAsync("$($bases[0])/$id/latest.json")) (Get-GSStallSeconds) $id
-        $v = [string]($json | ConvertFrom-Json).version
-        if ($v.Contains('-dev.')) { return $v }
-    } catch { }
-    ''
+    # Only 404/410 means "no dev latest". A 429, 5xx or network error is retried and then thrown, as fetch_lock.sh.
+    $url = "$($bases[0])/$id/latest.json"
+    for ($i = 0; $i -lt 4; $i++) {
+        try {
+            $json = Wait-GSTask ((Get-GSHttp).GetStringAsync($url)) (Get-GSStallSeconds) $id
+            $v = [string]($json | ConvertFrom-Json).version
+            if ($v.Contains('-dev.')) { return $v }
+            return ''
+        } catch {
+            if ("$_" -match '\b(404|410) \(') { return '' }
+            if ($i -eq 3) { throw "cannot read ${url}: $_" }
+            Write-Host "retry $url ($_)"
+            Start-Sleep -Seconds ([math]::Pow(2, $i))
+        }
+    }
 }
 
 # The download lists: remove: entries, and the pack: entries of a list without merge: true (what fetch_lock.sh reads the same way).
@@ -110,8 +119,9 @@ foreach ($p in $doc.packs) {
     $why = Why $p
     if ($List) { Write-Host ("{0} {1} {2} {3}" -f $(if ($why) { 'skip ' } else { 'fetch' }), $p.id, $p.version, $why); continue }
     $unpinned = $false
-    if ($devLatest -and ($kind -eq 'pack' -or $kind -eq 'store')) {
-        $dv = Get-DevLatest $p.id
+    if ($devLatest -and -not $why -and ($kind -eq 'store' -or ($kind -eq 'pack' -and $Packs))) {
+        try { $dv = Get-DevLatest $p.id }
+        catch { Write-Host "FAILED $($p.id) $($p.version) $_ (lock $Lock)" -ForegroundColor Red; $bad++; continue }
         # A store is repo content: never step back.
         if ($dv -and $kind -eq 'store' -and [version](($dv -split '[-+]')[0]) -le [version](($p.version -split '[-+]')[0])) { $dv = '' }
         if ($dv -and $dv -cne $p.version) {
@@ -122,7 +132,7 @@ foreach ($p in $doc.packs) {
     if ($kind -eq 'pack' -and -not $Packs) { continue }
     if ($kind -ne 'store' -and $kind -ne 'pack') { continue }
     if ($why) { Write-Host "skip $($p.id) ($why)"; continue }
-    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(if ($unpinned) { 'dev-latest' } else { Pin $p $bases[0] })$(if ($kind -ne 'pack' -and $p.into) { ' assets-only' })"
+    $pre = "$($p.id)/$($p.version)"; $want = "$($p.id) $($p.version) $(if ($unpinned) { 'dev-latest' } else { Pin $p $bases[0] })$(if ($kind -ne 'pack' -and $p.into) { ' assets-only' })$(if ($kind -ne 'pack') { ' sha256' })"
     $out = if ($kind -eq 'pack') { Join-Path $Packs $pre } else { Join-Path $Root $p.into }
     $stamp = Join-Path $out '.gs-pack'
     if ($kind -ne 'pack' -and $p.into -and (Test-Path $out)) { Get-ChildItem -Path $out -Recurse -Filter project.godot -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -Force $_.FullName; Write-Host "removed nested project.godot $($_.FullName)" } }
@@ -139,7 +149,7 @@ foreach ($p in $doc.packs) {
             if ($kind -ne 'pack' -and $p.into -and ((($f.path -split '/')[-1] -eq 'project.godot') -or ($f.path -match '\.(gd|gdextension|cs)$'))) { Remove-Item -LiteralPath (Join-Path $out $f.path) -Force -ErrorAction SilentlyContinue; continue }
             $obj = "$pre/objects/$($f.sha256.Substring(0,2))/$($f.sha256)"
             if ($kind -eq 'pack') { $dest = Join-Path $out "objects/$($f.sha256.Substring(0,2))/$($f.sha256)"; if ((Test-Path $dest) -or $seen[$dest]) { continue }; $seen[$dest] = $true }
-            else { $dest = Join-Path $out $f.path; if ((Test-Path $dest) -and ($KeepExisting -or ((Get-Item $dest).Length -eq $f.size))) { continue } }
+            else { $dest = Join-Path $out $f.path; if ((Test-Path $dest) -and ($KeepExisting -or (((Get-Item $dest).Length -eq $f.size) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash -eq $f.sha256)))) { continue } }
             [pscustomobject]@{ Obj = $obj; Dest = $dest; Sha = $f.sha256; Size = [long]$f.size }
         })
         $bytes = [long]0; foreach ($t in $todo) { $bytes += $t.Size }

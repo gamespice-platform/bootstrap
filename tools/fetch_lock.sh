@@ -277,10 +277,28 @@ def canon(u):
 PROD_HOSTS = ("content.gamespice.net", "dotgames.org")
 DEVLATEST = base.startswith("http") and not any(h in base for h in PROD_HOSTS) and os.environ.get("GS_CDN_PIN", "") != "1"
 def dev_latest(pid):
-    try:
-        v = json.load(get(bases[0] + "/" + pid + "/latest.json")).get("version", "")
-        return v if "-dev." in v else ""
-    except Exception: return ""
+    # Only 404/410 means "no dev latest". A 429, 5xx or network error is retried and then raised: falling back to the
+    # lock's pin would silently install the old version.
+    url = bases[0] + "/" + pid + "/latest.json"
+    for attempt in range(4):
+        try:
+            v = json.load(get(url)).get("version", "")
+            return v if "-dev." in v else ""
+        except Exception as e:
+            code = getattr(e, "code", 0)
+            if code in (404, 410): return ""
+            if attempt == 3: raise IOError("cannot read %s: %s" % (url, e))
+            wait = 2 ** attempt
+            if code == 429:
+                try: wait = min(30, max(wait, int(e.headers.get("Retry-After", ""))))
+                except (TypeError, ValueError): pass
+            print("retry %s (%s)" % (url, e), flush=True)
+            time.sleep(wait)
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
 def base_ver(v): return [int(n) for n in re.findall(r"\d+", re.split(r"[-+]", v)[0])]
 
 def run_all(calls):
@@ -305,7 +323,11 @@ def do_pack(p):
     # One lock entry, start to finish. Returns 1 when it failed (reported on stderr), else 0.
     pid, ver, into, kind = p["id"], p["version"], p.get("into", ""), p.get("kind", "pack")
     mh = pinned(p); stamp_sha = mh(bases[0])
-    dv = dev_latest(pid) if DEVLATEST and kind in ("pack", "store") else ""
+    dv = ""
+    if DEVLATEST and (kind == "store" or (kind == "pack" and packs)) and not wanted(p):
+        try: dv = dev_latest(pid)
+        except Exception as e:
+            print("FAILED", pid, ver, e, "(lock %s)" % os.path.abspath(lock), file=sys.stderr); return 1
     if dv and kind == "store" and base_ver(dv) <= base_ver(ver): dv = ""   # a store is repo content: never step back
     if dv and dv != ver:
         print("dev-latest", pid, ver, "->", dv, "(unpinned, lock untouched)"); ver = dv; mh = lambda b: None; stamp_sha = "dev-latest"
@@ -331,7 +353,7 @@ def do_pack(p):
     w = wanted(p)
     if w: print("skip", pid, "(%s)" % w); return 0
     out = os.path.join(root, into); stamp = os.path.join(out, ".gs-pack")
-    want = "%s %s %s%s" % (pid, ver, stamp_sha, " assets-only" if into else "")   # assets-only: stamps from before the code skip are refetched once
+    want = "%s %s %s%s" % (pid, ver, stamp_sha, " assets-only" if into else "") + " sha256"   # a new suffix re-verifies older installs once (assets-only, sha256)
     if into and os.path.isdir(out):
         for d, _, fs in os.walk(out):
             if "project.godot" in fs:
@@ -356,7 +378,7 @@ def do_pack(p):
                 except OSError: pass
                 continue
             dest = os.path.join(out, rel)
-            if not (os.path.exists(dest) and (keep or os.path.getsize(dest) == f["size"])): todo.append((dest, f))
+            if not (os.path.exists(dest) and (keep or (os.path.getsize(dest) == f["size"] and file_sha(dest) == f["sha256"]))): todo.append((dest, f))
         total = sum(f["size"] for _, f in todo); n = len(files)
         if todo:
             print("fetching %s %s: %d files, %.1f MB%s" % (pid, ver, len(todo), total / 1048576,
