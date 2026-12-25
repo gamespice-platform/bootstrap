@@ -826,7 +826,7 @@ function Sync-Repo ($proj, $url) {
             }
         }
 
-        $filter = if (Test-Blobless $proj) { @('--filter=blob:none') } else { @() }
+        $filter = @(if (Test-Blobless $proj) { '--filter=blob:none' })
         $cloneErr = @(git clone -q @filter $effective $dir 2>&1 | ForEach-Object { "$_" })
         if ($LASTEXITCODE -eq 0) {
             # A repository created on GitHub and never pushed to clones fine and
