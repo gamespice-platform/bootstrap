@@ -29,7 +29,7 @@ Set-ExecutionPolicy RemoteSigned -Scope CurrentUser   # once, if PowerShell refu
 
 Everything goes into `./projects` next to the script (gitignored). Run it again at any time to pull updates. Uncommitted work is never overwritten. Set `GS_PROJECTS` (`-Projects` on Windows) to use another folder. The first line printed says where it decided to put things.
 
-A plain run with no selection clones every repository in `projects.tsv`: all games, all map repositories and the optional weapon and monster packs.
+A plain run with no selection clones every repository in `projects.tsv`: all games, all map repositories and the optional weapon and monster packs. The WW2 weapons (`fc-weapons-ww2`) are the exception: run `./bootstrap.sh fc fc-weapons-ww2` once to get them.
 
 ## What it does
 
@@ -149,6 +149,7 @@ There are no hard-coded lists in the scripts, because lists in several places go
 | A project's `.gitignore`, `/addons/<name>` lines | The addons that project needs. |
 | `# bootstrap-link: <repo>/<path>` above an ignored path | A content folder from another repository. |
 | `# bootstrap-optional` above an addon line | An optional pack. Linked by default, skipped with `--min`. |
+| `# bootstrap-optin: <addon>` with `addons/<addon>` (no leading slash) | A pack that is off by default. Linked only when its repository is checked out or named (`./bootstrap.sh fc fc-weapons-ww2`). CI and release builds never fetch it. |
 | `# bootstrap-natives: <repo> <tag>` above an addon line | A native library. Bootstrap fetches that release and checks its `SHA256SUMS` before linking. A gs-sim checkout on main gets main's CI build (`refs/natives/main`) instead; `GS_NATIVES=pinned` keeps the release. A local `--export` packs whichever is installed. |
 
 `gs-workbench` is in `projects.tsv` and is linked into every game and `gs-game-template`.

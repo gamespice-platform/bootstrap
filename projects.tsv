@@ -54,7 +54,7 @@
 # 2026-11-27). Add a repository here when its history dwarfs its checkout and code is a small
 # part of it; games and addons stay full clones. `bootstrap --full-clones` clones everything
 # whole. tests/test_clone_mode.sh fails on a name here that is not a project.
-# bootstrap-blobless: fc-weapons zee-gs-weapons zz-modern-weapons zz-medieval-weapons zz-historical-monsters
+# bootstrap-blobless: fc-weapons zee-gs-weapons zz-modern-weapons zz-medieval-weapons zz-historical-monsters fc-vehicles fc-weapons-ww2
 gs-2d	git@github.com:gamespice-platform/2d.git	dot-2d
 gs-achievements	git@github.com:gamespice-platform/achievements.git	dot-achievements
 gs-audio	git@github.com:gamespice-platform/audio.git	dot-audio
@@ -160,6 +160,9 @@ murder-mystery-maps	git@github.com:zees-games/murder-mystery-maps.git
 lam-maps	git@github.com:zees-games/lam-maps.git
 natural-disasters	git@github.com:zees-games/natural-disasters.git
 fc-weapons	git@github.com:zees-games/fc-weapons.git	arena-weapons
+fc-vehicles	git@github.com:zees-games/fc-vehicles.git
+# fc-weapons-ww2 is optional: not synced by default (OPTIN_REPOS in bootstrap.sh / .ps1).
+fc-weapons-ww2	git@github.com:zees-games/fc-weapons-ww2.git
 zee-gs-weapons	git@github.com:zees-games/zee-gs-weapons.git	zee-dot-weapons
 zombie-zone-maps	git@github.com:zees-games/zombie-zone-maps.git
 zz-modern-weapons	git@github.com:zees-games/zz-modern-weapons.git

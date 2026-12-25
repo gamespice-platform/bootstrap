@@ -296,8 +296,14 @@ function Get-Projects {
 # maps). A repository named on the command line is still synced. bootstrap.sh's lazy_map_repo.
 $script:lazyMapRepos = @('fc-dm-maps', 'fc-surf-dm-maps')
 function Test-LazyMap ($n) { ($env:GS_FETCH_MAPS -ne '1') -and ($script:lazyMapRepos -contains $n) }
-# Get-Projects, less the lazily delivered map repositories: what a sync of everything covers.
-function Get-DefaultProjects { Get-Projects | Where-Object { -not (Test-LazyMap $_.Name) } }
+# Optional packs: a sync of everything leaves them alone until one has been asked for by name
+# (.\bootstrap.ps1 fc fc-weapons-ww2); once checked out it is synced and linked like the rest.
+$script:optinRepos = @('fc-weapons-ww2')
+function Test-RepoWanted ($n) { (Test-Path (Join-Path $projectsDir "$n\.git")) -or ($script:selection -contains $n) }
+function Test-OptinSkipped ($n) { ($script:optinRepos -contains $n) -and -not (Test-RepoWanted $n) }
+# Get-Projects, less the lazily delivered map repositories and the optional packs nobody asked
+# for: what a sync of everything covers.
+function Get-DefaultProjects { Get-Projects | Where-Object { -not (Test-LazyMap $_.Name) -and -not (Test-OptinSkipped $_.Name) } }
 
 # Asset repositories cloned blobless (history's file contents fetched on demand): *-maps and
 # *-pack by name, the rest named on projects.tsv's "# bootstrap-blobless:" lines.
@@ -353,6 +359,13 @@ function Get-LinksFor ($proj) {
     Get-Content $gi |
         ForEach-Object { if ($_ -match '^/addons/([a-z0-9_]+)\s*$') { $Matches[1] } } |
         Where-Object { $skip -notcontains $_ }
+    # "# bootstrap-optin: <addon>": only when its repository is checked out or named (bootstrap.sh's optin_for).
+    foreach ($line in Get-Content $gi) {
+        if ($line -notmatch '^# bootstrap-optin: ([a-z0-9_]+)\s*$') { continue }
+        $a = $Matches[1]
+        $r = Get-AddonRepo $a
+        if ($r -and (Test-RepoWanted $r)) { $a }
+    }
 }
 
 # Addons a project marks optional (a weapon or monster pack it runs without): a

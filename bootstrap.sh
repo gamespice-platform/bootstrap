@@ -298,7 +298,28 @@ links_for() {
         [ -n "$opt" ] && { grep -vxF "$opt" <<< "$all"; return 0; }
     fi
     [ -n "$all" ] && printf '%s\n' "$all"
+    local a r
+    while read -r a; do
+        [ -n "$a" ] || continue
+        r="$(addon_repo "$a")"
+        [ -n "$r" ] && repo_wanted "$r" && printf '%s\n' "$a"
+    done <<< "$(optin_for "$1")"
     return 0
+}
+
+# Addons a project takes only on request: "# bootstrap-optin: <addon>" lines. Their ignore
+# line has no leading slash (addons/<name>), so CI and release builds never fetch them.
+optin_for() {
+    local gi; gi="$(gi_path "$1")"
+    [ -f "$gi" ] || return 0
+    sed -nE 's/^# bootstrap-optin: ([a-z0-9_]+)[[:space:]]*$/\1/p' "$gi"
+}
+
+# A repository that is checked out, or named on the command line.
+repo_wanted() {
+    [ -e "$PROJECTS_DIR/$1/.git" ] && return 0
+    case " ${ONLY[*]-} " in *" $1 "*) return 0 ;; esac
+    return 1
 }
 
 # A project's .gitignore: its checkout, else (for --plan) the one in PLAN_FROM.
@@ -399,8 +420,13 @@ listed() { projects | grep -qxF "$1"; }
 # repositories are their content and stay as they were.
 LAZY_MAP_REPOS="fc-dm-maps fc-surf-dm-maps"
 lazy_map_repo() { [ "${GS_FETCH_MAPS:-}" = 1 ] && return 1; case " $LAZY_MAP_REPOS " in *" $1 "*) return 0 ;; esac; return 1; }
-# projects(), less the lazily delivered map repositories: what a sync of everything covers.
-default_projects() { local p; projects | while read -r p; do lazy_map_repo "$p" || echo "$p"; done; }
+# Optional packs: a sync of everything leaves them alone until one has been asked for by name
+# (./bootstrap.sh fc fc-weapons-ww2); once checked out it is synced and linked like the rest.
+OPTIN_REPOS="fc-weapons-ww2"
+optin_skipped() { case " $OPTIN_REPOS " in *" $1 "*) ! repo_wanted "$1" ;; *) return 1 ;; esac; }
+# projects(), less the lazily delivered map repositories and the optional packs nobody asked
+# for: what a sync of everything covers.
+default_projects() { local p; projects | while read -r p; do lazy_map_repo "$p" || optin_skipped "$p" || echo "$p"; done; }
 
 # A name as typed -> the projects it means, or nothing.
 resolve_name() {
