@@ -11,7 +11,7 @@ foreach ($e in $errors) { Write-Host "  $($e.Extent.StartLineNumber): $($e.Messa
 foreach ($p in 'Export', 'PlayExport', 'PlayArgs') {
     Check "param -$p exists" ([bool]($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $p }))
 }
-$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Update-ExportFilters', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Get-MapHiddenPath', 'Get-MapPackLinks', 'Get-MapFolders', 'Test-MapsFetchedAtRuntime', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
+$wanted = 'Get-GodotTag', 'Get-ExportTemplates', 'Set-ExportPreset', 'Update-ExportFilters', 'Get-DefaultExportPreset', 'Hide-ExportPresets', 'Get-ExportNatives', 'Get-RuntimeNatives', 'Copy-RuntimeNatives', 'Get-NativesFor', 'Test-NativeBuiltHere', 'Write-BuildStamp', 'Get-ExportPlayArgs', 'Write-DebugLauncher', 'Get-MapHiddenPath', 'Get-MapPackLinks', 'Get-MapFolders', 'Test-MapsFetchedAtRuntime', 'Test-PathOrLink', 'Hide-MapFolders', 'Restore-MapFolders'
 $funcs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)
 foreach ($w in $wanted) {
     $f = $funcs | Where-Object { $_.Name -eq $w } | Select-Object -First 1
@@ -196,6 +196,11 @@ foreach ($d in $sg, $so) {
 Remove-Item (Join-Path $sb '.natives-windows-x86_64') -Force; Remove-Item (Join-Path $sg 'natives_id.json')
 $script:warned = @(); Write-BuildStamp $sg $so
 Check 'stamp: no stamp file warns, writes no natives_id.json' ($script:warned.Count -eq 1 -and -not (Test-Path (Join-Path $sg 'natives_id.json')))
+
+# The debug build's double-click launcher starts the exe beside it with the local debugger.
+$bat = Write-DebugLauncher (Join-Path $so 'game-fatal-contact.exe')
+Check 'launcher: play-debug.bat beside the exe' ($bat -eq (Join-Path $so 'play-debug.bat') -and (Test-Path $bat))
+Check 'launcher: -d --ignore-error-breaks, path relative to itself, output to a file' ((Get-Content $bat)[2] -ceq '"%~dp0game-fatal-contact.exe" -d --ignore-error-breaks %* > "%~dp0play-debug.log" 2>&1')
 
 Write-Host "test_export: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

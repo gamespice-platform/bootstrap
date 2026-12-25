@@ -15,7 +15,7 @@
         .\bootstrap.ps1 -StartMenu fc        the start menu of a game, run from your checkouts: Play Solo and Self-Host start your local game (untagged work included)
         .\bootstrap.ps1 -StartMenuShell fc   the web client's menu (gs-server-deploy); Play Solo there downloads the PUBLISHED game
         .\bootstrap.ps1 -PlayExport fc [-PlayArgs '+bot_quota 16 --map dm_atrium']   start that build (exporting first when there is none): offline; FC also 8 players, profiler overlay, `profiler_record` in the console records 60 s (F10: 10 s); -PlayArgs go to the game and win; -Export with it rebuilds first
-        .\bootstrap.ps1 -PlayExport fc -DebugBuild                    the same as a DEBUG build in build\windows-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers)
+        .\bootstrap.ps1 -PlayExport fc -DebugBuild                    the same as a DEBUG build in build\windows-debug, started with -d: recordings then time each GDScript function (slower than release, so not for FPS numbers); play-debug.bat there starts it the same way on a double-click
         .\bootstrap.ps1 -Links -Copy    copy the addons instead of linking them
         .\bootstrap.ps1 -Ssh            clone over SSH (to push from this machine); HTTPS is the default
         .\bootstrap.ps1 -Only fc,wipeout     only these, plus the addon and map repos they need
@@ -2340,7 +2340,21 @@ function Export-GameRun ($want, $proj, $dir) {
     if (-not (Copy-RuntimeNatives $dir 'windows' $outDir)) { return $false }
     $mb = [math]::Round(((Get-ChildItem $outDir -File | Measure-Object Length -Sum).Sum) / 1MB)
     Ok 'export' "$exe ($mb MB in $outDir, log in export.log)"
+    if ($DebugBuild) { Ok 'launcher' "double-click $(Write-DebugLauncher $exe)" }
     return $true
+}
+
+# A DEBUG build double-clicked on its own has no local debugger, so its recordings say "Script functions: off".
+# This .bat beside it starts it the way -PlayExport -DebugBuild does; %* passes the game's own arguments on.
+# The output goes to a file: the debugger prints every script function when a recording stops, which freezes a
+# game behind a console.
+function Write-DebugLauncher ($exe) {
+    $bat = Join-Path (Split-Path $exe -Parent) 'play-debug.bat'
+    Set-Content -LiteralPath $bat -Encoding ascii -Value @(
+        '@echo off'
+        'echo The game writes its output to "%~dp0play-debug.log". This window closes when the game does.'
+        "`"%~dp0$(Split-Path $exe -Leaf)`" -d --ignore-error-breaks %* > `"%~dp0play-debug.log`" 2>&1")
+    $bat
 }
 
 # Start the exported build, exporting it first when there is none. The profiler is in
@@ -2371,11 +2385,13 @@ function Play-Export ($want) {
         Write-Host "using the build of $((Get-Item $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm')); .\bootstrap.ps1 -Export $want rebuilds it$(if ($DebugBuild) { ' (add -DebugBuild for this one)' })" -ForegroundColor DarkGray
     }
     $a = @(Get-ExportPlayArgs $PlayArgs $proj)
-    # -d is what turns on per-function script times; it must come before the game's own "--" arguments.
-    if ($DebugBuild) { $a = @('-d', '--ignore-error-breaks') + $a }
-    Write-Host "$exe $($a -join ' ')" -ForegroundColor Cyan
+    # A debug build starts through its .bat (-d for per-function script times, output to a file); one exported before
+    # the launcher existed gets it here.
+    $run = if ($DebugBuild) { Write-DebugLauncher $exe } else { $exe }
+    if ($DebugBuild) { Write-Host "double-click to start it with script timing: $run" -ForegroundColor DarkGray }
+    Write-Host "$run $($a -join ' ')" -ForegroundColor Cyan
     Write-Host "F10 records 10 s, profiler_record in the console 60 s; reports: $(Join-Path (Get-UserDataDir $proj) profiles)" -ForegroundColor DarkGray
-    & $exe @a
+    & $run @a
 }
 
 # --- Content keys ----------------------------------------------------------
