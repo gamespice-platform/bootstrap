@@ -2198,7 +2198,9 @@ while [ $# -gt 0 ]; do
         --addons=*) addons_raw="$addons_raw,${1#--addons=}" ;;
         --play)    ARGS+=("$@"); break ;;   # its argument is a game, not a selection
         --start-menu|--start-menu-shell) ARGS+=("$@"); break ;;      # a game, then the client's own arguments
-        --export|--play-export) ARGS+=("$@"); break ;;   # a game, then (for --play-export) the game's own arguments
+        --export)  ARGS+=("$1")   # only the game is its argument: flags after it (--insecure) still count
+                   case "${2:-}" in ''|-*) ;; *) ARGS+=("$2"); shift ;; esac ;;
+        --play-export) ARGS+=("$@"); break ;;   # a game, then the game's own arguments
         -*)        ARGS+=("$1") ;;
         sync)      ARGS+=("$1") ;;
         *)         positional="$positional,$1" ;;   # a bare name selects, like --only

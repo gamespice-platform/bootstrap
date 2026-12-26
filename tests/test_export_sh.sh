@@ -21,7 +21,7 @@ eval "$block"
 for f in resolve_game godot_tag get_export_templates set_export_preset export_natives export_runtime_natives bundle_runtime_natives export_game play_export; do
     check "function $f exists" "declare -F $f >/dev/null"
 done
-for flag in '--export|--play-export) ARGS' '--list|--play|--start-menu|--start-menu-shell|--export|--play-export|' '    --export)' '    --play-export)'; do
+for flag in '--play-export) ARGS' '--list|--play|--start-menu|--start-menu-shell|--export|--play-export|' '    --export)' '    --play-export)'; do
     check "bootstrap.sh handles $flag" 'grep -qF -- "$flag" "$H/bootstrap.sh"'
 done
 check 'the help shows both modes' '[ "$(sed -n 3,48p "$H/bootstrap.sh" | grep -c -- "--export fc\|--play-export fc")" = 2 ]'
@@ -254,6 +254,13 @@ eval "$(sed -n '/^run_import() {/,/^}/p' "$H/bootstrap.sh")"
 ( find_godot() { echo "$T/lsgodot"; }; games() { echo mg-pong; }; ONLY=(); JOBS=1; SELF_DIR="$H"; fail=0; GS_IMPORT_MAPS= run_import >/dev/null 2>&1 )
 check 'map packs: --import does not see them' 'grep -q maps "$FAKELOG" && ! grep -qw world "$FAKELOG"'
 check 'map packs: --import puts them back' '[ -d "$P/world" ] && [ -d "$P/maps/custom" ]'
+
+# The flag loop: --export takes only its game, so later flags count; --play-export keeps the rest for the game.
+loop="$(sed -n '/^while \[ \$# -gt 0 \]; do$/,/^done$/p' "$H/bootstrap.sh")"
+parse() { ( ARGS=(); positional=""; unset GS_CDN_INSECURE; eval "$loop"; echo "${GS_CDN_INSECURE:-0} ${ARGS[*]}" ); }
+check 'flags: --insecure after --export <game>' '[ "$(parse --export mg-pong --insecure)" = "1 --export mg-pong" ]'
+check 'flags: --insecure before --export' '[ "$(parse --insecure --export mg-pong)" = "1 --export mg-pong" ]'
+check 'flags: after --play-export <game> they are the game'"'"'s' '[ "$(parse --play-export mg-pong --insecure)" = "0 --play-export mg-pong --insecure" ]'
 
 check 'docs name GS_IMPORT_MAPS\' 'grep -q GS_IMPORT_MAPS "$H/README.md" "$H"/docs/*.md'
 
