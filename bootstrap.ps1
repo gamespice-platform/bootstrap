@@ -298,7 +298,7 @@ $script:lazyMapRepos = @('fc-dm-maps', 'fc-surf-dm-maps')
 function Test-LazyMap ($n) { ($env:GS_FETCH_MAPS -ne '1') -and ($script:lazyMapRepos -contains $n) }
 # Optional packs: a sync of everything leaves them alone until one has been asked for by name
 # (.\bootstrap.ps1 fc fc-weapons-ww2); once checked out it is synced and linked like the rest.
-$script:optinRepos = @('fc-weapons-ww2')
+$script:optinRepos = @('fc-weapons-ww2', 'common-props')
 function Test-RepoWanted ($n) { (Test-Path (Join-Path $projectsDir "$n\.git")) -or ($script:selection -contains $n) }
 function Test-OptinSkipped ($n) { ($script:optinRepos -contains $n) -and -not (Test-RepoWanted $n) }
 # Get-Projects, less the lazily delivered map repositories and the optional packs nobody asked

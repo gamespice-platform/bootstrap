@@ -29,7 +29,7 @@ Set-ExecutionPolicy RemoteSigned -Scope CurrentUser   # once, if PowerShell refu
 
 Everything goes into `./projects` next to the script (gitignored). Run it again at any time to pull updates. Uncommitted work is never overwritten. Set `GS_PROJECTS` (`-Projects` on Windows) to use another folder. The first line printed says where it decided to put things.
 
-A plain run with no selection clones every repository in `projects.tsv`: all games, all map repositories and the optional weapon and monster packs. The WW2 weapons (`fc-weapons-ww2`) are the exception: run `./bootstrap.sh fc fc-weapons-ww2` once to get them.
+A plain run with no selection clones every repository in `projects.tsv`: all games, all map repositories and the optional weapon and monster packs. The WW2 weapons (`fc-weapons-ww2`) are the exception: run `./bootstrap.sh fc fc-weapons-ww2` once to get them. So are the shared prop assets (`common-props`, 3 GB): `./bootstrap.sh zombie-zone common-props`.
 
 ## What it does
 

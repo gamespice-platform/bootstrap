@@ -422,7 +422,7 @@ LAZY_MAP_REPOS="fc-dm-maps fc-surf-dm-maps"
 lazy_map_repo() { [ "${GS_FETCH_MAPS:-}" = 1 ] && return 1; case " $LAZY_MAP_REPOS " in *" $1 "*) return 0 ;; esac; return 1; }
 # Optional packs: a sync of everything leaves them alone until one has been asked for by name
 # (./bootstrap.sh fc fc-weapons-ww2); once checked out it is synced and linked like the rest.
-OPTIN_REPOS="fc-weapons-ww2"
+OPTIN_REPOS="fc-weapons-ww2 common-props"
 optin_skipped() { case " $OPTIN_REPOS " in *" $1 "*) ! repo_wanted "$1" ;; *) return 1 ;; esac; }
 # projects(), less the lazily delivered map repositories and the optional packs nobody asked
 # for: what a sync of everything covers.
