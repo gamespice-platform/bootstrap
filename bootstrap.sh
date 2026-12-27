@@ -978,6 +978,21 @@ LINKED_PROJECTS=0
 # like zz-modern-weapons' "into": "assets" is the runtime pack, not the source, and is left to the cloud).
 # Linking the scripts alone gave a checkout with no models, and ZeeArtDress fell back to a stand-in silently.
 # Hash-checked, present files skipped, once per repo per run. Returns 1 when a fetch failed (warned loudly).
+#
+# A source pack also lists .import files, and git's copy of those is the right one: pack 0.1.0 carries old
+# importer settings, a bootstrap without --keep-existing wrote them over the tracked files, and they stayed
+# there. Once the loose textures became importer="skip", zz knife/frag/vss drew nothing (2026-12-27). So a
+# tracked .import that the lock lists and that differs from git is restored; the replaced copy is kept.
+restore_pinned_imports() {   # <proj> <source repo dir>
+    local proj="$1" d="$2" rel bak n=0
+    [ -f "$d/source.lock.json" ] && [ -e "$d/.git" ] || return 0
+    bak="$d/.godot/replaced-imports"
+    while IFS= read -r -d '' rel; do
+        grep -qF "\"$rel\"" "$d/source.lock.json" || continue
+        mkdir -p "$bak/$(dirname "$rel")" && cp "$d/$rel" "$bak/$rel" && git -C "$d" checkout -q -- ":(literal)$rel" && n=$((n + 1))
+    done < <(git -C "$d" diff -z --name-only --relative -- '*.import' 2>/dev/null)
+    [ "$n" = 0 ] || warn "$proj" "restored $n stale .import file(s) in $(basename "$d") from git (replaced copies: $bak)"
+}
 ADDON_LOCKS_DONE=" "
 fetch_addon_locks() {   # <proj> <source repo>
     local proj="$1" src="$2" d="$PROJECTS_DIR/$2" f rc=0
@@ -993,6 +1008,7 @@ fetch_addon_locks() {   # <proj> <source repo>
         fi
         [ "$rc" = 0 ] || { warn "$proj" "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run $src/fetch-source.sh with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"; break; }
     done
+    restore_pinned_imports "$proj" "$d"
     return $rc
 }
 

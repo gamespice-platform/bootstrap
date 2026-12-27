@@ -1059,6 +1059,26 @@ function Warn-RunningGodot {
 # an addon folder, "into": "addons/..."). Hash-checked, present files skipped, once per repo per run. Returns $false when a
 # fetch failed (warned loudly). Runs before the copy, so -Copy carries the files too.
 $script:addonLocksDone = @{}
+# bootstrap.sh's restore_pinned_imports has the reasoning: a tracked .import that source.lock.json lists and
+# that differs from git holds a source pack's old importer settings, so git's copy comes back.
+function Restore-PinnedImports ($proj, $d) {
+    $lock = Join-Path $d 'source.lock.json'
+    if (-not (Test-Path $lock) -or -not (Test-Path (Join-Path $d '.git'))) { return }
+    $text = Get-Content -Raw -LiteralPath $lock
+    $bak = Join-Path $d '.godot\replaced-imports'
+    $n = 0
+    foreach ($rel in @(& git -C $d -c core.quotePath=false diff --name-only --relative -- '*.import' 2>$null)) {
+        if (-not $rel -or -not $text.Contains('"' + $rel + '"')) { continue }
+        $copy = Join-Path $bak $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path $copy) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $d $rel) -Destination $copy -Force
+        & git -C $d checkout -q -- ":(literal)$rel"
+        if ($LASTEXITCODE -eq 0) { $n++ }
+    }
+    $global:LASTEXITCODE = 0
+    if ($n -gt 0) { Warn $proj "restored $n stale .import file(s) in $(Split-Path -Leaf $d) from git (replaced copies: $bak)" }
+}
+
 function Get-AddonLocks ($proj, $src) {
     # A parallel link worker has the functions but not the script-level table below, so make it here.
     if ($null -eq $script:addonLocksDone) { $script:addonLocksDone = @{} }
@@ -1067,6 +1087,7 @@ function Get-AddonLocks ($proj, $src) {
     $fetcher = Join-Path $repoDir 'tools\fetch_lock.ps1'
     if (-not (Test-Path $fetcher)) { return $true }
     $d = Join-Path $projectsDir $src
+    $ok = $true
     foreach ($f in 'source.lock.json', 'content.lock.json') {
         $lock = Join-Path $d $f
         if (-not (Test-Path $lock)) { continue }
@@ -1076,10 +1097,12 @@ function Get-AddonLocks ($proj, $src) {
         if ($f -eq 'content.lock.json') { & $fetcher $lock -Only 'addons/*' -KeepExisting } else { & $fetcher $lock -KeepExisting }
         if ($LASTEXITCODE -ne 0) {
             Warn $proj "fetching $src/$f failed: its models and textures are missing, so weapons draw stand-ins. Run fetch-source with a working CDN (GS_CDN_URL / GS_PACKS_FROM)"
-            return $false
+            $ok = $false
+            break
         }
     }
-    return $true
+    Restore-PinnedImports $proj $d
+    return $ok
 }
 
 # bootstrap.sh's retire_dot_addons and forget_godot_paths have the reasoning: addons/dot_X goes

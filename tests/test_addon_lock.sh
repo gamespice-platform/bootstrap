@@ -38,7 +38,7 @@ RED=''; YLW=''; OFF=''
 warn() { printf '%-22s %s\n' "$1" "$2"; }
 REPO_DIR="$T/gs-bootstrap"; mkdir -p "$REPO_DIR" && cp -r "$SRC/tools" "$REPO_DIR/"
 PROJECTS_DIR="$T/proj"
-eval "$(sed -n '/^ADDON_LOCKS_DONE=/,/^}/p' "$SRC/bootstrap.sh")"
+eval "$(sed -n '/^restore_pinned_imports()/,/^}/p; /^ADDON_LOCKS_DONE=/,/^}/p' "$SRC/bootstrap.sh")"
 declare -F fetch_addon_locks >/dev/null; ok "fetch_addon_locks is in bootstrap.sh" $?
 
 fetch_addon_locks zz demo-weapons >/dev/null 2>&1; ok "source.lock.json restores the file" $?
@@ -63,6 +63,19 @@ rm -rf "$PROJECTS_DIR/demo-weapons/addons/zz_demo/assets" "$PROJECTS_DIR/demo-we
 out="$(GS_CDN_URL=http://127.0.0.1:1 fetch_addon_locks zzgame demo-weapons 2>&1)"; rc=$?
 [ "$rc" = 1 ]; ok "dead CDN returns 1" $?
 echo "$out" | grep -q "fetching demo-weapons/source.lock.json failed"; ok "dead CDN warns by name" $?
+
+# A tracked .import the source lock lists and an old pack overwrote comes back from git; one it does not list stays.
+W="$PROJECTS_DIR/demo-weapons"; A="$W/addons/zz_demo/assets"; mkdir -p "$A"
+echo handling=2 > "$A/zz_m4.glb.import"; echo mine=1 > "$A/other.glb.import"
+git -C "$W" init -q && git -C "$W" add -f "$A" && git -C "$W" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null commit -qm t
+sed -i 's|"packs"|"source_files": {"o/demo-source": {"addons/zz_demo/assets/zz_m4.glb.import": "x"}}, "packs"|' "$W/source.lock.json"
+echo handling=1 > "$A/zz_m4.glb.import"; echo mine=2 > "$A/other.glb.import"; ADDON_LOCKS_DONE=" "
+out="$(fetch_addon_locks zzgame demo-weapons 2>&1)"
+[ "$(cat "$A/zz_m4.glb.import")" = handling=2 ]; ok "stale pinned .import is restored from git" $?
+[ "$(cat "$W/.godot/replaced-imports/addons/zz_demo/assets/zz_m4.glb.import" 2>/dev/null)" = handling=1 ]; ok "the replaced copy is kept" $?
+[ "$(cat "$A/other.glb.import")" = mine=2 ]; ok "an unlisted .import is left alone" $?
+echo "$out" | grep -q "restored 1 stale .import"; ok "the restore is reported" $?
+grep -q 'Restore-PinnedImports \$proj \$d' "$SRC/bootstrap.ps1"; ok "ps1 restores pinned imports" $?
 
 # Wiring: link_addons fetches before linking, export refuses on a failed fetch.
 grep -q 'fetch_addon_locks "$proj" "$src"' "$SRC/bootstrap.sh"; ok "link_addons calls it" $?
