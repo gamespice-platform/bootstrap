@@ -1,3 +1,5 @@
+<p align="right"><a href="../README.md">← Back to README</a></p>
+
 Intentionally retained legacy ids (compat aliases, boot-migration sources) are protected from `tools/rename_dot_to_gs.py` with a marker in the line itself.
 
 | Marker | Protects |

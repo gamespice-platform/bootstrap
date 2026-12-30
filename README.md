@@ -287,6 +287,7 @@ Nobody vendors it, because it is a set of scripts and not an addon. It is how yo
 
 - [`docs/forgejo-ci.md`](docs/forgejo-ci.md): the internal Forgejo CI on the dev VM.
 - [`docs/rename-keep-markers.md`](docs/rename-keep-markers.md): markers that protect legacy ids from the dot-to-gs rename tool.
+- [`docs/history.md`](docs/history.md): Bugs worth recognising if they come back.
 
 ## Status
 

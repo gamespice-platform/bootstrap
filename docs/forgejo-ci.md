@@ -1,3 +1,5 @@
+<p align="right"><a href="../README.md">← Back to README</a></p>
+
 The internal CI: a Forgejo instance with one Actions runner on the dev VM (x-tmc-dev01). It exists so that "is CI red" and fast checks stop costing GitHub API quota (the shared `core` gh login is limited to 5000 requests an hour, and the sweep used 2-3 per repo).
 
 ## What runs
