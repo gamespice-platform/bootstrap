@@ -86,7 +86,7 @@ Set `GS_GIT_BASE` to clone from somewhere other than GitHub.
 ./bootstrap.sh --play fatal-contact   # or airdrift, playlot, hungario
 ```
 
-You need no server and no downloads. Every game plays offline when no dedicated server is attached (Fatal Contact gives you bots on a map, other games a map and a timer). You need Godot 4.7 on `PATH`, `GODOT` pointing at it, or `./bootstrap.sh --get-godot` (`.\bootstrap.ps1 -GetGodot`), which downloads the latest stable release.
+You need no server and no downloads. Every game plays offline when no dedicated server is attached (Fatal Contact gives you bots on a map, other games a map and a timer). You need Godot 4.7+ on `PATH`, `GODOT` pointing at it, or `./bootstrap.sh --get-godot` (`.\bootstrap.ps1 -GetGodot`), which downloads the latest stable release.
 
 To make a release build, run `./bootstrap.sh --export fatal-contact` (`-Export` on Windows). It uses the game's `Linux x86_64` or `Windows x86_64` preset and writes to the game's `build/` folder. `--play-export <game>` starts that build, exporting first if needed. Add `-DebugBuild` on Windows (`--debug-build` before `--export` on Linux) for a debug build in `build/windows-debug` that starts with `-d`, so profiler recordings time each GDScript function; it runs slower, so do not compare its FPS with a release build.
 
